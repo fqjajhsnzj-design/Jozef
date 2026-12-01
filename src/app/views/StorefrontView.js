@@ -1,0 +1,1923 @@
+import { clear, el, isSafeHref, isSafeImagePreviewUrl, renderSafeRichText, stripRichHtml } from '../dom.js';
+import { formatMoney, formatUsdPrecise, t } from '../i18n.js';
+import { svgIcon } from '../icons.js';
+import { resolveFastMediaUrl } from '../media.js';
+import { apiFetch, navigate, setState, showToast, state } from '../state.js';
+
+let sliderInterval = null;
+let currentSlideIndex = 0;
+let level2SearchQuery = '';
+let level3SearchQuery = '';
+let level3AvailFilter = 'all'; // 'all' | 'available'
+
+function stopSliderTimer() {
+  if (sliderInterval) {
+    clearInterval(sliderInterval);
+    sliderInterval = null;
+  }
+}
+
+function handleSlideClick(linkUrl) {
+  if (!linkUrl) return;
+  if (linkUrl.startsWith('#category:')) {
+    const slug = linkUrl.replace('#category:', '').trim();
+    const cat = state.categories.find((c) => c.slug === slug);
+    if (cat) {
+      navigate('category', { categoryId: cat.id, subcategoryId: null });
+    }
+  } else if (linkUrl === '#recharge') {
+    if (state.user) navigate('recharge');
+    else navigate('register');
+  } else if (linkUrl === '#categories') {
+    document.getElementById('categories-section')?.scrollIntoView({ behavior: 'smooth' });
+  } else if (isSafeHref(linkUrl, false)) {
+    const a = document.createElement('a');
+    a.href = linkUrl;
+    a.target = '_blank';
+    a.rel = 'noopener noreferrer';
+    a.click();
+  }
+}
+
+function renderFullBleedCover(
+  imageUrl,
+  altText,
+  fallbackIcon = 'grid',
+  imgHoverClass = 'group-hover:scale-105',
+  options = {}
+) {
+  const priority = Boolean(options.priority);
+  const fitMode = options.fit === 'contain' ? 'contain' : 'cover';
+  const container = el('div', {
+    className:
+      fitMode === 'contain'
+        ? 'w-full h-full relative overflow-hidden bg-gradient-to-br from-[#230b15] via-[#16080e] to-[#2c0c19] es-sky-img-loading flex items-center justify-center'
+        : 'w-full h-full relative overflow-hidden es-sky-fallback-art es-sky-img-loading',
+  });
+
+  const renderFallback = () => {
+    container.classList.remove('es-sky-img-loading');
+    clear(container);
+    container.appendChild(
+      el(
+        'div',
+        {
+          className:
+            'w-full h-full flex items-center justify-center bg-gradient-to-br from-rose-700 via-rose-800 to-slate-950 text-rose-100/90',
+        },
+        svgIcon(fallbackIcon, fitMode === 'contain' ? 'w-8 h-8 sm:w-10 sm:h-10' : 'w-12 h-12')
+      )
+    );
+  };
+
+  const resolvedUrl = imageUrl ? resolveFastMediaUrl(imageUrl, state.settings) : '';
+  if (resolvedUrl && isSafeImagePreviewUrl(resolvedUrl)) {
+    const img = el('img', {
+      src: resolvedUrl,
+      alt: altText || state.settings?.store_name || 'JOZEF CARD',
+      loading: priority ? 'eager' : 'lazy',
+      decoding: 'async',
+      fetchpriority: priority ? 'high' : 'auto',
+      referrerPolicy: 'no-referrer',
+      draggable: 'false',
+      className: `w-full h-full ${
+        fitMode === 'contain' ? 'object-contain object-center' : 'object-cover object-center'
+      } ${imgHoverClass} transition-all duration-300 opacity-0`,
+      onLoad: (e) => {
+        container.classList.remove('es-sky-img-loading');
+        e.currentTarget.classList.remove('opacity-0');
+      },
+      onError: () => renderFallback(),
+    });
+    if (img.complete && img.naturalWidth > 0) {
+      container.classList.remove('es-sky-img-loading');
+      img.classList.remove('opacity-0');
+    }
+    container.appendChild(img);
+  } else {
+    renderFallback();
+  }
+
+  return container;
+}
+
+function isProductAvailable(product) {
+  if (!product) return false;
+  if (product.is_in_stock !== undefined) return Boolean(product.is_in_stock);
+  const flagAvail = Number(product.is_available ?? 1) === 1;
+  const hasStock =
+    product.product_type !== 'stock' ||
+    product.stock_remaining === undefined ||
+    Number(product.stock_remaining) > 0;
+  return flagAvail && hasStock;
+}
+
+function resolveProductImage(product) {
+  if (product.image_url && isSafeImagePreviewUrl(product.image_url)) return product.image_url;
+  if (product.category_image_url && isSafeImagePreviewUrl(product.category_image_url)) {
+    return product.category_image_url;
+  }
+  const visited = new Set();
+  let curId = Number(product.category_id || 0);
+  while (curId && !visited.has(curId)) {
+    visited.add(curId);
+    const cat = state.categories.find((c) => Number(c.id) === curId);
+    if (!cat) break;
+    if (cat.image_url && isSafeImagePreviewUrl(cat.image_url)) return cat.image_url;
+    curId = Number(cat.parent_id || 0);
+  }
+  return '';
+}
+
+function getDescendantCategoryIds(categories, rootId) {
+  const result = new Set();
+  const rootNum = Number(rootId);
+  if (!rootNum) return result;
+  const queue = [rootNum];
+  while (queue.length > 0) {
+    const cur = queue.shift();
+    if (result.has(cur)) continue;
+    result.add(cur);
+    for (const c of categories || []) {
+      if (Number(c.parent_id || 0) === cur && !result.has(Number(c.id))) {
+        queue.push(Number(c.id));
+      }
+    }
+  }
+  return result;
+}
+
+function getCategoryAncestors(categories, targetId) {
+  const chain = [];
+  const visited = new Set();
+  let curId = Number(targetId || 0);
+  while (curId && !visited.has(curId)) {
+    visited.add(curId);
+    const node = (categories || []).find((c) => Number(c.id) === curId);
+    if (!node) break;
+    chain.unshift(node);
+    curId = Number(node.parent_id || 0);
+  }
+  return chain;
+}
+
+function renderSlider() {
+  const { sliders, lang } = state;
+  stopSliderTimer();
+
+  if (!sliders || sliders.length === 0) return null;
+  if (currentSlideIndex >= sliders.length) currentSlideIndex = 0;
+
+  const track = el('div', {
+    className: 'flex transition-transform duration-500 ease-out h-full',
+    style: { transform: 'translateX(0%)' },
+  });
+
+  const isRtl = lang === 'ar';
+
+  const dotsContainer = el('div', {
+    className: 'absolute bottom-3 inset-x-0 flex items-center justify-center gap-1.5 z-10',
+  });
+
+  const updateSlidePosition = (nextIndex) => {
+    currentSlideIndex = (nextIndex + sliders.length) % sliders.length;
+    const offset = isRtl ? currentSlideIndex * 100 : -currentSlideIndex * 100;
+    track.style.transform = `translateX(${offset}%)`;
+    Array.from(dotsContainer.children).forEach((dot, idx) => {
+      dot.className = `h-1.5 rounded-full transition-all cursor-pointer ${
+        idx === currentSlideIndex ? 'w-6 bg-rose-300' : 'w-1.5 bg-white/45 hover:bg-white/75'
+      }`;
+    });
+  };
+
+  sliders.forEach((slide, idx) => {
+    const title = lang === 'ar' ? slide.title_ar : slide.title_en;
+    const subtitle = lang === 'ar' ? slide.subtitle_ar : slide.subtitle_en;
+
+    const slideCard = el(
+      'div',
+      {
+        className: 'relative w-full shrink-0 aspect-[16/9] sm:aspect-[21/9] cursor-pointer select-none overflow-hidden',
+        onClick: () => handleSlideClick(slide.link_url),
+      },
+      renderFullBleedCover(slide.image_url, title || 'Banner', 'sparkles', '', { priority: idx === 0 }),
+      title || subtitle
+        ? el(
+            'div',
+            {
+              className:
+                'absolute inset-0 bg-gradient-to-t from-slate-950/85 via-rose-950/35 to-transparent flex flex-col justify-end p-5 sm:p-8',
+            },
+            el(
+              'div',
+              { className: 'relative z-10 max-w-2xl space-y-1.5 text-white' },
+              title
+                ? el('h2', {
+                    className: 'text-lg sm:text-2xl font-bold tracking-tight leading-snug drop-shadow-sm',
+                    text: title,
+                  })
+                : null,
+              subtitle
+                ? el('p', {
+                    className: 'text-xs sm:text-sm text-rose-100/90 line-clamp-2',
+                    text: subtitle,
+                  })
+                : null
+            )
+          )
+        : null
+    );
+
+    track.appendChild(slideCard);
+  });
+
+  sliders.forEach((_, idx) => {
+    dotsContainer.appendChild(
+      el('button', {
+        type: 'button',
+        'aria-label': `Slide ${idx + 1}`,
+        onClick: (e) => {
+          e.stopPropagation();
+          updateSlidePosition(idx);
+        },
+      })
+    );
+  });
+
+  let dragStartX = null;
+  let dragging = false;
+
+  const wrapper = el(
+    'section',
+    {
+      className:
+        'relative rounded-2xl overflow-hidden border border-rose-400/30 dark:border-rose-400/35 bg-slate-900 es-sky-glow-ring',
+      onPointerdown: (e) => {
+        dragStartX = e.clientX;
+        dragging = true;
+        stopSliderTimer();
+      },
+      onPointerup: (e) => {
+        if (!dragging || dragStartX === null) return;
+        const delta = e.clientX - dragStartX;
+        dragging = false;
+        dragStartX = null;
+        if (Math.abs(delta) > 40) {
+          if (isRtl) {
+            updateSlidePosition(delta > 0 ? currentSlideIndex + 1 : currentSlideIndex - 1);
+          } else {
+            updateSlidePosition(delta < 0 ? currentSlideIndex + 1 : currentSlideIndex - 1);
+          }
+        }
+        startTimer();
+      },
+      onMouseenter: stopSliderTimer,
+      onMouseleave: () => startTimer(),
+    },
+    track,
+    dotsContainer,
+    sliders.length > 1
+      ? el(
+          'button',
+          {
+            type: 'button',
+            'aria-label': 'Previous slide',
+            className:
+              'hidden sm:flex absolute top-1/2 -translate-y-1/2 start-3 z-10 w-9 h-9 rounded-full bg-slate-950/60 hover:bg-rose-700/85 text-white items-center justify-center backdrop-blur-sm transition-colors cursor-pointer border border-rose-300/20',
+            onClick: (e) => {
+              e.stopPropagation();
+              updateSlidePosition(currentSlideIndex - 1);
+            },
+          },
+          svgIcon(isRtl ? 'chevron-right' : 'chevron-left', 'w-5 h-5')
+        )
+      : null,
+    sliders.length > 1
+      ? el(
+          'button',
+          {
+            type: 'button',
+            'aria-label': 'Next slide',
+            className:
+              'hidden sm:flex absolute top-1/2 -translate-y-1/2 end-3 z-10 w-9 h-9 rounded-full bg-slate-950/60 hover:bg-rose-700/85 text-white items-center justify-center backdrop-blur-sm transition-colors cursor-pointer border border-rose-300/20',
+            onClick: (e) => {
+              e.stopPropagation();
+              updateSlidePosition(currentSlideIndex + 1);
+            },
+          },
+          svgIcon(isRtl ? 'chevron-left' : 'chevron-right', 'w-5 h-5')
+        )
+      : null
+  );
+
+  function startTimer() {
+    stopSliderTimer();
+    if (sliders.length > 1) {
+      sliderInterval = setInterval(() => {
+        if (state.route !== 'store') {
+          stopSliderTimer();
+          return;
+        }
+        updateSlidePosition(currentSlideIndex + 1);
+      }, 4500);
+    }
+  }
+
+  updateSlidePosition(currentSlideIndex);
+  startTimer();
+
+  return wrapper;
+}
+
+const MOBILE_GRID_COLS = {
+  1: 'grid-cols-1',
+  2: 'grid-cols-2',
+  3: 'grid-cols-3',
+};
+
+const DESKTOP_GRID_COLS = {
+  2: 'md:grid-cols-2 lg:grid-cols-2',
+  3: 'md:grid-cols-3 lg:grid-cols-3',
+  4: 'md:grid-cols-3 lg:grid-cols-4',
+  5: 'md:grid-cols-3 lg:grid-cols-5',
+  6: 'md:grid-cols-4 lg:grid-cols-6',
+};
+
+function getLayoutGridClasses(groupKey, defaults) {
+  const layout = state.settings?.card_layout_json?.[groupKey] || defaults;
+  const homeColsVal = Number(state.settings?.home_columns);
+  const deskNum =
+    groupKey === 'categories' && [3, 4, 5].includes(homeColsVal)
+      ? homeColsVal
+      : Number(layout.cols_desktop || defaults.cols_desktop);
+  const desk = DESKTOP_GRID_COLS[deskNum] || DESKTOP_GRID_COLS[defaults.cols_desktop];
+
+  if (groupKey === 'categories') {
+    const isLegacyUntouched =
+      Number(layout.cols_mobile) === 2 && String(layout.shape || '') === '1:1';
+    const mobCount = isLegacyUntouched
+      ? 3
+      : Number(layout.cols_mobile || defaults.cols_mobile || 3);
+    const mob = MOBILE_GRID_COLS[mobCount] || MOBILE_GRID_COLS[3];
+    const smClass = mobCount >= 3 ? 'sm:grid-cols-3' : 'sm:grid-cols-2';
+    const shape =
+      layout.shape === '16:9'
+        ? 'aspect-video'
+        : layout.shape === '4:3'
+          ? 'aspect-[4/3]'
+          : 'aspect-[16/10]';
+    return {
+      gridClass: `grid ${mob} ${smClass} ${desk} gap-2 sm:gap-4 items-stretch`,
+      shapeClass: shape,
+    };
+  }
+
+  const mob = MOBILE_GRID_COLS[Number(layout.cols_mobile)] || MOBILE_GRID_COLS[defaults.cols_mobile];
+  const shape = layout.shape === '1:1' ? 'aspect-square' : 'aspect-[16/9]';
+  return { gridClass: `grid ${mob} sm:grid-cols-2 ${desk} gap-2.5 sm:gap-4`, shapeClass: shape };
+}
+
+function getPackageSquareGridClass() {
+  const layout = state.settings?.card_layout_json?.products || {};
+  const deskNum = Number(layout.cols_desktop || 4);
+  const deskMap = {
+    2: 'md:grid-cols-3 lg:grid-cols-3',
+    3: 'md:grid-cols-3 lg:grid-cols-4',
+    4: 'md:grid-cols-4 lg:grid-cols-4',
+    5: 'md:grid-cols-4 lg:grid-cols-5',
+    6: 'md:grid-cols-4 lg:grid-cols-6',
+  };
+  const desk = deskMap[deskNum] || 'md:grid-cols-4 lg:grid-cols-4';
+  return `grid grid-cols-3 sm:grid-cols-3 ${desk} gap-2 sm:gap-3.5`;
+}
+
+function getTitleColorClass(hex, lightDefaultHex, baseCls) {
+  const clean = String(hex || '').trim().toUpperCase();
+  if (clean && clean !== lightDefaultHex) {
+    return `${baseCls}`;
+  }
+  return `${baseCls} dark:text-white`;
+}
+
+function renderNewsTicker() {
+  const { newsTicker, lang } = state;
+  if (!newsTicker || newsTicker.length === 0) return null;
+  const isAr = lang === 'ar';
+
+  const makeItems = () =>
+    newsTicker.map((item) => {
+      const label = isAr ? item.text_ar : item.text_en || item.text_ar;
+      return el(
+        'button',
+        {
+          type: 'button',
+          dir: isAr ? 'rtl' : 'ltr',
+          className:
+            'inline-flex items-center gap-2 text-xs font-semibold text-slate-700 dark:text-slate-100 hover:text-rose-700 dark:hover:text-rose-300 cursor-pointer shrink-0',
+          onClick: () => handleSlideClick(item.link_url),
+        },
+        el('span', { className: 'w-2 h-2 rounded-full bg-rose-600 dark:bg-rose-400 shrink-0' }),
+        el('span', { text: label })
+      );
+    });
+
+  return el(
+    'div',
+    {
+      className: 'rounded-2xl es-sky-card px-4 py-2.5 flex items-center gap-3 overflow-hidden',
+    },
+    el(
+      'span',
+      {
+        className:
+          'inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-gradient-to-r from-rose-700 to-rose-800 text-white text-[11px] font-bold shrink-0 whitespace-nowrap shadow-xs',
+      },
+      svgIcon('bell', 'w-3.5 h-3.5'),
+      el('span', { text: isAr ? 'آخر الأخبار' : 'News' })
+    ),
+    el(
+      'div',
+      { dir: 'ltr', className: 'flex-1 overflow-hidden' },
+      el('div', { className: 'es-ticker-track' }, ...makeItems(), ...makeItems())
+    )
+  );
+}
+
+function renderProductCard(product) {
+  const { lang, currency, settings, user } = state;
+  const rates = settings.exchange_rates || { USD: 1 };
+  const colors = settings.theme_colors_json || {};
+  const { shapeClass } = getLayoutGridClasses('products', { cols_desktop: 4, cols_mobile: 3, shape: '1:1' });
+  const name = lang === 'ar' ? product.name_ar : product.name_en;
+  const desc = stripRichHtml(lang === 'ar' ? product.description_ar : product.description_en);
+  const catName = lang === 'ar' ? product.category_name_ar : product.category_name_en;
+  const delivery = lang === 'ar' ? product.delivery_time_ar : product.delivery_time_en;
+  const coverUrl = resolveProductImage(product);
+  const available = isProductAvailable(product);
+
+  const basePrice = Number(product.base_price_usd ?? product.price_usd ?? 0);
+  const effectivePrice = Number(product.effective_price_usd ?? product.price_usd ?? 0);
+  const hasDiscount = effectivePrice < basePrice;
+
+  const prodTitleColorCls = getTitleColorClass(
+    colors.product_title,
+    '#0F172A',
+    'text-[var(--es-prod-title,#0F172A)]'
+  );
+  const prodPriceColorCls =
+    colors.product_price && colors.product_price.toUpperCase() !== '#9F1239'
+      ? 'text-[var(--es-prod-price,#9F1239)]'
+      : 'text-rose-700 dark:text-rose-400';
+
+  const statusText = available
+    ? !user
+      ? `${t(lang, 'availableForPurchase')} · ${t(lang, 'requiresLoginNote')}`
+      : t(lang, 'availableForPurchase')
+    : t(lang, 'unavailableNow');
+
+  return el(
+    'article',
+    {
+      'aria-disabled': available ? undefined : 'true',
+      className: `group min-w-0 w-full rounded-2xl overflow-hidden es-sky-card flex flex-col justify-between transition-all ${
+        available
+          ? 'cursor-pointer hover:-translate-y-0.5'
+          : 'cursor-not-allowed select-none opacity-60 grayscale-[45%] blur-[1.2px]'
+      }`,
+      onClick: available ? () => navigate('product', { product }) : undefined,
+    },
+    el(
+      'div',
+      { className: available ? undefined : 'pointer-events-none' },
+      el(
+        'div',
+        { className: `w-full ${shapeClass} overflow-hidden relative` },
+        renderFullBleedCover(coverUrl, name, 'package', available ? 'group-hover:scale-105' : '')
+      ),
+      el(
+        'div',
+        { className: 'p-4 pb-2 space-y-2' },
+        el(
+          'div',
+          { className: 'flex items-center justify-between gap-2 text-[11px] font-medium text-slate-500 dark:text-rose-200/75' },
+          el('span', { className: 'truncate', text: catName || '' }),
+          el('span', { className: 'shrink-0', text: delivery })
+        ),
+        el('h3', {
+          className: `text-base font-bold ${prodTitleColorCls} leading-snug line-clamp-2`,
+          text: name,
+        }),
+        desc
+          ? el('p', {
+              className: 'text-xs text-slate-500 dark:text-slate-300/80 line-clamp-2 leading-relaxed',
+              text: desc,
+            })
+          : null,
+        el(
+          'div',
+          { className: 'flex items-center gap-1.5 pt-0.5 text-[11px] font-semibold' },
+          el('span', {
+            className: `w-2 h-2 rounded-full shrink-0 ${
+              available ? 'bg-emerald-500' : 'bg-rose-500'
+            }`,
+          }),
+          el('span', {
+            className: available
+              ? 'text-emerald-700 dark:text-emerald-400'
+              : 'text-rose-700 dark:text-rose-400',
+            text: statusText,
+          })
+        )
+      )
+    ),
+    el(
+      'div',
+      {
+        className: `mx-4 mb-4 mt-2 pt-3 border-t border-rose-200/60 dark:border-rose-400/15 flex items-center justify-between gap-3 ${
+          available ? '' : 'pointer-events-none'
+        }`,
+      },
+      el(
+        'div',
+        { className: 'flex flex-col' },
+        el('span', {
+          className: `text-base font-bold font-mono-num ${prodPriceColorCls}`,
+          text: formatMoney(effectivePrice, currency, rates),
+        }),
+        hasDiscount
+          ? el('span', {
+              className: 'text-[11px] font-mono-num text-slate-400 line-through',
+              text: formatMoney(basePrice, currency, rates),
+            })
+          : null
+      ),
+      el('span', {
+        className: available
+          ? 'px-3.5 py-1.5 rounded-xl bg-rose-500/12 dark:bg-rose-400/15 text-rose-800 dark:text-rose-200 group-hover:bg-rose-700 group-hover:text-white text-xs font-bold transition-colors whitespace-nowrap'
+          : 'px-3.5 py-1.5 rounded-xl bg-slate-200/80 dark:bg-slate-800 text-slate-500 dark:text-slate-400 text-xs font-semibold whitespace-nowrap',
+        text: available ? (lang === 'ar' ? 'طلب الآن' : 'Order') : t(lang, 'unavailableNow'),
+      })
+    )
+  );
+}
+
+function renderSquarePackageTile(product, categoryFallbackImage = '', options = {}) {
+  const { lang, currency, settings } = state;
+  const rates = settings.exchange_rates || { USD: 1 };
+  const colors = settings.theme_colors_json || {};
+  const isAr = lang === 'ar';
+  const name = isAr ? product.name_ar : product.name_en;
+  const coverUrl = resolveProductImage(product) || categoryFallbackImage;
+  const available = isProductAvailable(product);
+  const selected = Boolean(options.selected);
+
+  const basePrice = Number(product.base_price_usd ?? product.price_usd ?? 0);
+  const effectivePrice = Number(product.effective_price_usd ?? product.price_usd ?? 0);
+  const hasDiscount = effectivePrice < basePrice;
+
+  const prodTitleColorCls = getTitleColorClass(
+    colors.product_title,
+    '#0F172A',
+    'text-[var(--es-prod-title,#0F172A)]'
+  );
+  const prodPriceColorCls =
+    colors.product_price && colors.product_price.toUpperCase() !== '#9F1239'
+      ? 'text-[var(--es-prod-price,#9F1239)]'
+      : 'text-rose-700 dark:text-rose-400';
+
+  return el(
+    'article',
+    {
+      role: available ? 'button' : undefined,
+      tabIndex: available ? 0 : undefined,
+      'aria-disabled': available ? undefined : 'true',
+      className: `group min-w-0 w-full rounded-xl sm:rounded-2xl overflow-hidden es-sky-card flex flex-col justify-between transition-all ${
+        selected ? 'ring-2 ring-rose-500 border-rose-500' : ''
+      } ${
+        available
+          ? 'cursor-pointer hover:-translate-y-0.5'
+          : 'cursor-not-allowed select-none opacity-65 grayscale-[40%]'
+      }`,
+      onClick: available ? () => navigate('product', { product }) : undefined,
+      onKeydown: available
+        ? (e) => {
+            if (e.key === 'Enter' || e.key === ' ') {
+              e.preventDefault();
+              navigate('product', { product });
+            }
+          }
+        : undefined,
+    },
+    el(
+      'div',
+      { className: `w-full aspect-square overflow-hidden relative ${available ? '' : 'pointer-events-none'}` },
+      renderFullBleedCover(coverUrl, name, 'package', available ? 'group-hover:scale-105' : ''),
+      !available
+        ? el('span', {
+            className:
+              'absolute top-1.5 end-1.5 z-10 px-1.5 py-0.5 rounded-md bg-rose-600/90 text-white text-[9px] font-bold shadow-xs',
+            text: isAr ? 'غير متوفر' : 'N/A',
+          })
+        : hasDiscount
+          ? el('span', {
+              className:
+                'absolute top-1.5 start-1.5 z-10 px-1.5 py-0.5 rounded-md bg-amber-500/95 text-white text-[9px] font-bold shadow-xs font-mono-num',
+              text: basePrice > 0 ? `-${Math.max(1, Math.round(((basePrice - effectivePrice) / basePrice) * 100))}%` : 'VIP',
+            })
+          : null
+    ),
+    el(
+      'div',
+      {
+        className: `p-2 sm:p-3 flex-1 flex flex-col justify-between gap-1.5 text-center ${
+          available ? '' : 'pointer-events-none'
+        }`,
+      },
+      el('h3', {
+        className: `text-[11px] sm:text-xs font-bold ${prodTitleColorCls} leading-tight line-clamp-2 min-h-[1.85rem] flex items-center justify-center`,
+        text: name,
+      }),
+      el(
+        'div',
+        { className: 'flex flex-col items-center gap-0.5' },
+        el('span', {
+          className: `text-[11px] sm:text-sm font-extrabold font-mono-num ${prodPriceColorCls} leading-tight truncate max-w-full`,
+          text: formatMoney(effectivePrice, currency, rates),
+        }),
+        hasDiscount
+          ? el('span', {
+              className: 'text-[9px] sm:text-[11px] font-mono-num text-slate-400 line-through leading-none',
+              text: formatMoney(basePrice, currency, rates),
+            })
+          : null
+      ),
+      el('span', {
+        className: available
+          ? selected
+            ? 'w-full py-1.5 px-1.5 sm:px-2.5 rounded-lg bg-rose-700 text-white text-[10px] sm:text-xs font-bold transition-colors whitespace-nowrap shadow-xs'
+            : 'w-full py-1.5 px-1.5 sm:px-2.5 rounded-lg bg-gradient-to-r from-rose-700 to-rose-800 group-hover:from-rose-600 group-hover:to-rose-700 text-white text-[10px] sm:text-xs font-bold transition-colors whitespace-nowrap shadow-xs'
+          : 'w-full py-1.5 px-1.5 sm:px-2.5 rounded-lg bg-slate-200/80 dark:bg-slate-800 text-slate-500 dark:text-slate-400 text-[10px] sm:text-xs font-semibold whitespace-nowrap',
+        text: available
+          ? selected
+            ? isAr
+              ? 'مختار حالياً'
+              : 'Selected'
+            : isAr
+              ? 'شراء'
+              : 'Buy'
+          : isAr
+            ? 'غير متوفر'
+            : 'Unavailable',
+      })
+    )
+  );
+}
+
+function renderUnifiedDirectProductTile(product, categoryFallbackImage = '', shapeClass = 'aspect-[16/10]') {
+  const { lang, currency, settings } = state;
+  const rates = settings.exchange_rates || { USD: 1 };
+  const available = isProductAvailable(product);
+  const title = lang === 'ar' ? product.name_ar : product.name_en;
+  const coverUrl = resolveProductImage(product) || categoryFallbackImage;
+  const effectivePrice = Number(product.effective_price_usd ?? product.price_usd ?? 0);
+  const subtitle = available
+    ? formatMoney(effectivePrice, currency, rates)
+    : t(lang, 'unavailableNow');
+  const imageAspectClass =
+    shapeClass === 'aspect-video' || shapeClass === 'aspect-[16/9]'
+      ? 'aspect-video'
+      : shapeClass === 'aspect-[4/3]'
+        ? 'aspect-[4/3]'
+        : 'aspect-[16/10]';
+
+  return el(
+    available ? 'button' : 'div',
+    {
+      type: available ? 'button' : undefined,
+      role: available ? undefined : 'button',
+      'aria-disabled': available ? undefined : 'true',
+      className: `group min-w-0 w-full h-full overflow-hidden p-0 rounded-xl sm:rounded-2xl es-sky-card flex flex-col text-center transition-all ${
+        available
+          ? 'cursor-pointer hover:-translate-y-0.5'
+          : 'cursor-not-allowed select-none opacity-60 grayscale-[45%]'
+      }`,
+      onClick: available ? () => navigate('product', { product }) : undefined,
+    },
+    el(
+      'div',
+      {
+        className: `w-full ${imageAspectClass} shrink-0 overflow-hidden bg-[#16080e] ${
+          available ? '' : 'pointer-events-none'
+        }`,
+      },
+      renderFullBleedCover(coverUrl, title, 'package', available ? 'group-hover:scale-[1.03]' : '', {
+        fit: 'contain',
+      })
+    ),
+    el(
+      'div',
+      {
+        className: `flex-1 w-full px-1.5 py-1 sm:px-2.5 sm:py-1.5 border-t border-rose-200/60 dark:border-rose-400/15 bg-white/90 dark:bg-slate-900/90 flex flex-col items-center justify-center gap-0.5 ${
+          available ? '' : 'pointer-events-none'
+        }`,
+      },
+      el('h3', {
+        className:
+          'w-full text-[11px] sm:text-xs font-bold text-[var(--es-prod-title,#4C0519)] dark:text-slate-100 leading-tight text-center line-clamp-2 break-words',
+        text: title,
+      }),
+      el('p', {
+        className: `text-[10px] sm:text-[11px] font-semibold leading-none line-clamp-1 font-mono-num ${
+          available ? 'text-rose-700 dark:text-rose-300' : 'text-slate-500 dark:text-slate-400'
+        }`,
+        text: subtitle,
+      })
+    )
+  );
+}
+
+function renderFullBleedCategoryTile(cat, shapeClass, subtitleText, onClick, options = {}) {
+  const { lang } = state;
+  const title = lang === 'ar' ? cat.name_ar : cat.name_en;
+  const imageAspectClass =
+    shapeClass === 'aspect-video' || shapeClass === 'aspect-[16/9]'
+      ? 'aspect-video'
+      : shapeClass === 'aspect-[4/3]'
+        ? 'aspect-[4/3]'
+        : 'aspect-[16/10]';
+
+  return el(
+    'button',
+    {
+      type: 'button',
+      className:
+        'group min-w-0 w-full h-full overflow-hidden p-0 rounded-xl sm:rounded-2xl es-sky-card flex flex-col text-center cursor-pointer hover:-translate-y-0.5 transition-all',
+      onClick,
+    },
+    el(
+      'div',
+      {
+        className: `w-full ${imageAspectClass} shrink-0 overflow-hidden bg-[#16080e]`,
+      },
+      renderFullBleedCover(cat.image_url, title, cat.icon_key || 'grid', 'group-hover:scale-[1.03]', {
+        ...options,
+        fit: 'contain',
+      })
+    ),
+    el(
+      'div',
+      {
+        className:
+          'flex-1 w-full px-1.5 py-1 sm:px-2.5 sm:py-1.5 border-t border-rose-200/60 dark:border-rose-400/15 bg-white/90 dark:bg-slate-900/90 flex items-center justify-center',
+      },
+      el('h3', {
+        className:
+          'w-full text-[11px] sm:text-[13px] font-bold text-[var(--es-cat-title,#4C0519)] dark:text-slate-100 leading-tight text-center line-clamp-2 break-words',
+        text: title,
+      })
+    )
+  );
+}
+
+export function renderStorefrontHome() {
+  const { lang, categories, products, searchQuery, user, settings } = state;
+  const topCategories = categories.filter((c) => !c.parent_id);
+  const catLayout = getLayoutGridClasses('categories', { cols_desktop: 4, cols_mobile: 3, shape: '16:10' });
+  const packageGridClass = getPackageSquareGridClass();
+
+  const welcomeCfg = settings?.welcome_config_json || {};
+  if (state.initialized && !state.welcomeShownThisSession && welcomeCfg.enabled && welcomeCfg.content_html) {
+    state.welcomeShownThisSession = true;
+    setTimeout(() => {
+      if (!state.modal && state.route === 'store') {
+        setState({ modal: { type: 'welcome-popup' } });
+        const closeSec = Number(welcomeCfg.auto_close_sec || 0);
+        if (closeSec > 0) {
+          setTimeout(() => {
+            if (state.modal?.type === 'welcome-popup') {
+              setState({ modal: null });
+            }
+          }, closeSec * 1000);
+        }
+      }
+    }, 60);
+  }
+
+  const searchInput = el('input', {
+    type: 'search',
+    value: searchQuery,
+    placeholder: t(lang, 'searchPlaceholder'),
+    className:
+      'w-full rounded-xl border border-rose-200 dark:border-rose-400/25 bg-white/90 dark:bg-slate-900/90 ps-10 pe-4 py-3 text-sm text-slate-900 dark:text-white placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-rose-500',
+    onInput: (e) => {
+      state.searchQuery = e.target.value;
+      const resultsEl = document.getElementById('search-results-container');
+      if (resultsEl) {
+        renderSearchResultsInto(resultsEl);
+      }
+    },
+  });
+
+  function renderSearchResultsInto(container) {
+    const q = state.searchQuery.trim().toLowerCase();
+    clear(container);
+    if (!q) return;
+
+    const matchedSubs = categories.filter(
+      (c) =>
+        c.parent_id &&
+        (`${c.name_ar} ${c.name_en} ${c.description_ar} ${c.description_en}`).toLowerCase().includes(q)
+    );
+
+    const matchedProds = products.filter(
+      (p) =>
+        p.name_ar.toLowerCase().includes(q) ||
+        p.name_en.toLowerCase().includes(q) ||
+        (p.description_ar || '').toLowerCase().includes(q) ||
+        (p.description_en || '').toLowerCase().includes(q) ||
+        (p.category_name_ar || '').toLowerCase().includes(q) ||
+        (p.category_name_en || '').toLowerCase().includes(q)
+    );
+
+    container.appendChild(
+      el(
+        'div',
+        { className: 'space-y-5' },
+        matchedSubs.length > 0
+          ? el(
+              'div',
+              { className: 'space-y-3' },
+              el('h3', {
+                className: 'text-sm font-bold text-rose-700 dark:text-rose-300',
+                text: `${t(lang, 'servicesHeading')} (${matchedSubs.length})`,
+              }),
+              el(
+                'div',
+                { className: 'grid grid-cols-3 sm:grid-cols-3 lg:grid-cols-4 gap-2 sm:gap-3.5 items-stretch' },
+                ...matchedSubs.map((sub) => {
+                  const descIds = getDescendantCategoryIds(categories, sub.id);
+                  const subCount = products.filter((p) => descIds.has(Number(p.category_id))).length;
+                  const ancestors = getCategoryAncestors(categories, sub.id);
+                  const rootCat = ancestors[0] || sub;
+                  return renderFullBleedCategoryTile(
+                    sub,
+                    'aspect-[16/10]',
+                    `${subCount} ${t(lang, 'packagesCount')}`,
+                    () => navigate('category', { categoryId: rootCat.id, subcategoryId: sub.id === rootCat.id ? null : sub.id })
+                  );
+                })
+              )
+            )
+          : null,
+        el(
+          'div',
+          { className: 'space-y-3' },
+          el('h2', {
+            className: 'text-lg font-bold text-slate-900 dark:text-white',
+            text: `${t(lang, 'searchResults')} (${matchedProds.length})`,
+          }),
+          matchedProds.length > 0
+            ? el('div', { className: packageGridClass }, ...matchedProds.map((p) => renderSquarePackageTile(p)))
+            : matchedSubs.length === 0
+              ? el('p', {
+                  className: 'text-sm text-slate-500 dark:text-slate-400 py-4',
+                  text: t(lang, 'noProductsFound'),
+                })
+              : null
+        )
+      )
+    );
+  }
+
+  const searchResultsContainer = el('div', { id: 'search-results-container' });
+  if (searchQuery.trim()) {
+    renderSearchResultsInto(searchResultsContainer);
+  }
+
+  return el(
+    'div',
+    { className: 'space-y-4 sm:space-y-6' },
+    // 1. Auto-rotating DB Slider
+    renderSlider(),
+
+    // 1b. News Ticker Marquee
+    renderNewsTicker(),
+
+    // 2. Quick Recharge Strip with Sky Blue glow
+    el(
+      'section',
+      {
+        className:
+          'rounded-2xl es-sky-banner p-4 sm:p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4',
+      },
+      el(
+        'div',
+        { className: 'flex items-center gap-3.5' },
+        el(
+          'div',
+          {
+            className:
+              'w-11 h-11 rounded-xl bg-rose-500/15 dark:bg-rose-400/20 text-rose-700 dark:text-rose-300 border border-rose-400/25 flex items-center justify-center shrink-0',
+          },
+          svgIcon('wallet', 'w-5 h-5')
+        ),
+        el(
+          'div',
+          {},
+          el('h2', {
+            className: 'text-sm sm:text-base font-bold text-slate-900 dark:text-white',
+            text: t(lang, 'quickRechargeTitle'),
+          }),
+          el('p', {
+            className: 'text-xs text-slate-600 dark:text-rose-100/80 mt-0.5',
+            text: t(lang, 'quickRechargeSubtitle'),
+          })
+        )
+      ),
+      el(
+        'button',
+        {
+          type: 'button',
+          className:
+            'inline-flex items-center justify-center gap-2 px-5 py-2.5 rounded-xl bg-gradient-to-r from-rose-700 to-rose-800 hover:from-rose-600 hover:to-rose-700 text-white text-xs sm:text-sm font-semibold shadow-sm transition-all whitespace-nowrap shrink-0 cursor-pointer',
+          onClick: () => (user ? navigate('recharge') : navigate('register')),
+        },
+        svgIcon('plus-circle', 'w-4 h-4'),
+        el('span', { text: t(lang, 'quickRechargeBtn') })
+      )
+    ),
+
+    // Global Search Bar
+    el(
+      'div',
+      { className: 'relative' },
+      el(
+        'span',
+        { className: 'absolute inset-y-0 start-3.5 flex items-center text-rose-600 dark:text-rose-400 pointer-events-none' },
+        svgIcon('search', 'w-4 h-4')
+      ),
+      searchInput
+    ),
+
+    searchResultsContainer,
+
+    // 3. Level 1 — Full-Bleed Main Categories Grid («جميع التصنيفات»)
+    el(
+      'section',
+      { id: 'categories-section', className: 'space-y-4' },
+      el(
+        'div',
+        { className: 'flex items-center justify-between' },
+        el('h2', {
+          className: 'text-lg sm:text-xl font-bold text-slate-900 dark:text-white',
+          text: t(lang, 'allCategories'),
+        }),
+        el('span', {
+          className: 'text-xs font-mono-num text-rose-700 dark:text-rose-300 font-semibold',
+          text: `${topCategories.length} ${lang === 'ar' ? 'تصنيف' : 'categories'}`,
+        })
+      ),
+      el(
+        'div',
+        { className: catLayout.gridClass },
+        ...topCategories.map((cat, idx) => {
+          const catSubs = categories.filter((s) => Number(s.parent_id || 0) === Number(cat.id));
+          const descIds = getDescendantCategoryIds(categories, cat.id);
+          const count = products.filter((p) => descIds.has(Number(p.category_id))).length;
+
+          const subtitle =
+            catSubs.length > 0
+              ? `${catSubs.length} ${t(lang, 'servicesCount')} · ${count} ${t(lang, 'packagesCount')}`
+              : `${count} ${t(lang, 'productsCount')}`;
+
+          return renderFullBleedCategoryTile(
+            cat,
+            catLayout.shapeClass,
+            subtitle,
+            () => {
+              level2SearchQuery = '';
+              level3SearchQuery = '';
+              level3AvailFilter = 'all';
+              navigate('category', { categoryId: cat.id, subcategoryId: null });
+            },
+            { priority: idx < 5 }
+          );
+        })
+      )
+    )
+  );
+}
+
+export function renderCategoryView() {
+  const { lang, categories, products, selectedCategoryId, selectedSubcategoryId } = state;
+  const activeNodeId = Number(selectedSubcategoryId || selectedCategoryId || 0);
+  const activeNode =
+    categories.find((c) => Number(c.id) === activeNodeId) ||
+    categories.find((c) => Number(c.id) === Number(selectedCategoryId));
+  if (!activeNode) return renderStorefrontHome();
+
+  const ancestors = getCategoryAncestors(categories, activeNode.id);
+  const rootCategory = ancestors[0] || activeNode;
+  const parentNode = ancestors.length > 1 ? ancestors[ancestors.length - 2] : null;
+  const inheritedFallbackImg = [...ancestors].reverse().find((a) => a.image_url)?.image_url || '';
+
+  const subcategories = categories.filter((c) => Number(c.parent_id || 0) === Number(activeNode.id));
+  const activeDescIds = getDescendantCategoryIds(categories, activeNode.id);
+  const subDescIds = new Set([...activeDescIds].filter((id) => id !== Number(activeNode.id)));
+
+  const buildAncestorsBreadcrumb = () =>
+    el(
+      'nav',
+      { className: 'flex flex-wrap items-center gap-2 text-xs font-semibold' },
+      el(
+        'button',
+        {
+          type: 'button',
+          className: 'inline-flex items-center gap-1 text-rose-700 dark:text-rose-400 hover:underline cursor-pointer',
+          onClick: () => navigate('store', { categoryId: null, subcategoryId: null }),
+        },
+        svgIcon(lang === 'ar' ? 'chevron-right' : 'chevron-left', 'w-4 h-4'),
+        el('span', { text: t(lang, 'allCategories') })
+      ),
+      ...ancestors.flatMap((anc) => {
+        const isCurrent = Number(anc.id) === Number(activeNode.id);
+        return [
+          el('span', { className: 'text-slate-400', text: '/' }),
+          isCurrent
+            ? el('span', {
+                className: 'text-slate-800 dark:text-slate-100',
+                text: lang === 'ar' ? anc.name_ar : anc.name_en,
+              })
+            : el('button', {
+                type: 'button',
+                className: 'text-rose-700 dark:text-rose-400 hover:underline cursor-pointer',
+                text: lang === 'ar' ? anc.name_ar : anc.name_en,
+                onClick: () => {
+                  level2SearchQuery = '';
+                  level3SearchQuery = '';
+                  setState({
+                    selectedCategoryId: rootCategory.id,
+                    selectedSubcategoryId: Number(anc.id) === Number(rootCategory.id) ? null : anc.id,
+                  });
+                },
+              }),
+        ];
+      })
+    );
+
+  // Hub Level: Whenever activeNode has child categories (supports Main -> Sub -> Sub-sub -> ...)
+  if (subcategories.length > 0) {
+    const directProducts = products.filter((p) => Number(p.category_id) === Number(activeNode.id));
+    const totalCatProducts = products.filter((p) => activeDescIds.has(Number(p.category_id))).length;
+
+    const servicesGridContainer = el('div', { className: 'space-y-6' });
+
+    const renderLevel2Filtered = () => {
+      clear(servicesGridContainer);
+      const q = level2SearchQuery.trim().toLowerCase();
+      const matchedSubs = subcategories.filter((sub) => {
+        if (!q) return true;
+        return `${sub.name_ar} ${sub.name_en} ${sub.description_ar || ''} ${sub.description_en || ''}`
+          .toLowerCase()
+          .includes(q);
+      });
+
+      const matchedDirectProducts = directProducts.filter((p) => {
+        if (!q) return true;
+        return `${p.name_ar} ${p.name_en} ${p.description_ar || ''} ${p.description_en || ''}`
+          .toLowerCase()
+          .includes(q);
+      });
+
+      const matchedSubPackages = q
+        ? products.filter(
+            (p) =>
+              subDescIds.has(Number(p.category_id)) &&
+              `${p.name_ar} ${p.name_en} ${p.description_ar || ''}`.toLowerCase().includes(q)
+          )
+        : [];
+
+      const subCatLayout = getLayoutGridClasses('categories', {
+        cols_desktop: 4,
+        cols_mobile: 3,
+        shape: '16:10',
+      });
+
+      const unifiedTiles = [
+        ...matchedSubs.map((sub) => {
+          const subChildCount = categories.filter((c) => Number(c.parent_id || 0) === Number(sub.id)).length;
+          const subTreeIds = getDescendantCategoryIds(categories, sub.id);
+          const subProdCount = products.filter((p) => subTreeIds.has(Number(p.category_id))).length;
+          const tileCat = {
+            ...sub,
+            image_url: sub.image_url || inheritedFallbackImg,
+          };
+          const tileSubtitle =
+            subChildCount > 0
+              ? `${subChildCount} ${t(lang, 'servicesCount')} · ${subProdCount} ${t(lang, 'packagesCount')}`
+              : `${subProdCount} ${t(lang, 'packagesCount')}`;
+          return renderFullBleedCategoryTile(
+            tileCat,
+            subCatLayout.shapeClass,
+            tileSubtitle,
+            () => {
+              level2SearchQuery = '';
+              level3SearchQuery = '';
+              level3AvailFilter = 'all';
+              setState({ selectedCategoryId: rootCategory.id, selectedSubcategoryId: sub.id });
+            }
+          );
+        }),
+        ...matchedDirectProducts.map((prod) =>
+          renderUnifiedDirectProductTile(
+            prod,
+            activeNode.image_url || inheritedFallbackImg,
+            subCatLayout.shapeClass
+          )
+        ),
+      ];
+
+      if (unifiedTiles.length > 0) {
+        servicesGridContainer.appendChild(
+          el(
+            'div',
+            { className: 'space-y-3.5' },
+            el(
+              'div',
+              { className: 'flex items-center justify-between' },
+              el('h2', {
+                className: 'text-base sm:text-lg font-bold text-slate-900 dark:text-white',
+                text: t(lang, 'servicesHeading'),
+              }),
+              el('span', {
+                className: 'text-xs font-mono-num text-rose-700 dark:text-rose-300 font-semibold',
+                text: `${unifiedTiles.length} ${t(lang, 'servicesCount')}`,
+              })
+            ),
+            el(
+              'div',
+              {
+                className: subCatLayout.gridClass,
+              },
+              ...unifiedTiles
+            )
+          )
+        );
+      } else if (matchedSubPackages.length === 0) {
+        servicesGridContainer.appendChild(
+          el('p', {
+            className: 'text-sm text-slate-500 dark:text-slate-400 py-8 text-center',
+            text: t(lang, 'noProductsFound'),
+          })
+        );
+      }
+
+      if (q && matchedSubPackages.length > 0) {
+        servicesGridContainer.appendChild(
+          el(
+            'div',
+            { className: 'space-y-3.5' },
+            el('h3', {
+              className: 'text-base font-bold text-slate-900 dark:text-white',
+              text: `${t(lang, 'searchResults')} (${matchedSubPackages.length})`,
+            }),
+            el(
+              'div',
+              { className: getPackageSquareGridClass() },
+              ...matchedSubPackages.map((p) => renderSquarePackageTile(p, inheritedFallbackImg))
+            )
+          )
+        );
+      }
+    };
+
+    renderLevel2Filtered();
+
+    const quickServiceSearch = el('input', {
+      type: 'search',
+      value: level2SearchQuery,
+      placeholder: t(lang, 'quickServiceSearch'),
+      className:
+        'w-full rounded-xl border border-rose-200 dark:border-rose-400/25 bg-white/95 dark:bg-slate-900/95 ps-10 pe-4 py-3 text-sm text-slate-900 dark:text-white placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-rose-500',
+      onInput: (e) => {
+        level2SearchQuery = e.target.value;
+        renderLevel2Filtered();
+      },
+    });
+
+    return el(
+      'div',
+      { className: 'space-y-6' },
+      buildAncestorsBreadcrumb(),
+
+      // Category Banner Header
+      el(
+        'div',
+        { className: 'rounded-2xl es-sky-banner p-4 sm:p-5 flex items-center justify-between gap-4 flex-wrap' },
+        el(
+          'div',
+          { className: 'flex items-center gap-4 min-w-0 flex-1' },
+          el(
+            'div',
+            { className: 'w-20 sm:w-24 aspect-[16/10] rounded-xl overflow-hidden shrink-0 shadow-sm bg-[#16080e]' },
+            renderFullBleedCover(
+              activeNode.image_url || inheritedFallbackImg,
+              lang === 'ar' ? activeNode.name_ar : activeNode.name_en,
+              activeNode.icon_key || 'grid',
+              '',
+              { fit: 'contain' }
+            )
+          ),
+          el(
+            'div',
+            { className: 'min-w-0 flex-1' },
+            el('h1', {
+              className: 'text-lg sm:text-xl font-bold text-slate-900 dark:text-white',
+              text: lang === 'ar' ? activeNode.name_ar : activeNode.name_en,
+            }),
+            el('p', {
+              className: 'text-xs sm:text-sm text-slate-600 dark:text-rose-100/80 mt-1 line-clamp-2',
+              text: lang === 'ar' ? activeNode.description_ar : activeNode.description_en,
+            }),
+            el('p', {
+              className: 'text-[11px] font-semibold font-mono-num text-rose-700 dark:text-rose-300 mt-1.5',
+              text: `${subcategories.length} ${t(lang, 'servicesCount')} · ${totalCatProducts} ${t(lang, 'packagesCount')}`,
+            })
+          )
+        ),
+        parentNode
+          ? el(
+              'button',
+              {
+                type: 'button',
+                className:
+                  'inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-white/80 dark:bg-slate-900/75 border border-rose-300/40 text-xs font-bold text-rose-800 dark:text-rose-200 hover:bg-rose-700 hover:text-white transition-colors cursor-pointer shrink-0',
+                onClick: () =>
+                  setState({
+                    selectedCategoryId: rootCategory.id,
+                    selectedSubcategoryId: Number(parentNode.id) === Number(rootCategory.id) ? null : parentNode.id,
+                  }),
+              },
+              svgIcon(lang === 'ar' ? 'chevron-right' : 'chevron-left', 'w-4 h-4'),
+              el('span', { text: lang === 'ar' ? parentNode.name_ar : parentNode.name_en })
+            )
+          : null
+      ),
+
+      // Quick Service Search Bar
+      el(
+        'div',
+        { className: 'relative' },
+        el(
+          'span',
+          { className: 'absolute inset-y-0 start-3.5 flex items-center text-rose-600 dark:text-rose-400 pointer-events-none' },
+          svgIcon('search', 'w-4 h-4')
+        ),
+        quickServiceSearch
+      ),
+
+      servicesGridContainer
+    );
+  }
+
+  // Leaf Level: Packages / Products inside activeNode
+  const activeProducts = products.filter((p) => Number(p.category_id) === Number(activeNode.id));
+  const siblingCategories = parentNode
+    ? categories.filter((c) => Number(c.parent_id || 0) === Number(parentNode.id))
+    : [];
+
+  const packagesContainer = el('div', { className: 'space-y-4' });
+  const packageGridClass = getPackageSquareGridClass();
+
+  const renderLevel3Packages = () => {
+    clear(packagesContainer);
+    const q = level3SearchQuery.trim().toLowerCase();
+    const filtered = activeProducts.filter((p) => {
+      if (level3AvailFilter === 'available' && !isProductAvailable(p)) return false;
+      if (!q) return true;
+      return `${p.name_ar} ${p.name_en} ${p.description_ar || ''} ${p.description_en || ''}`
+        .toLowerCase()
+        .includes(q);
+    });
+
+    packagesContainer.appendChild(
+      el(
+        'div',
+        { className: 'flex items-center justify-between' },
+        el('h2', {
+          className: 'text-base sm:text-lg font-bold text-slate-900 dark:text-white',
+          text: t(lang, 'packagesHeading'),
+        }),
+        el('span', {
+          className: 'text-xs font-mono-num text-rose-700 dark:text-rose-300 font-semibold',
+          text: `${filtered.length} ${t(lang, 'packagesCount')}`,
+        })
+      )
+    );
+
+    if (filtered.length > 0) {
+      packagesContainer.appendChild(
+        el(
+          'div',
+          { className: packageGridClass },
+          ...filtered.map((p) =>
+            renderSquarePackageTile(p, activeNode.image_url || inheritedFallbackImg)
+          )
+        )
+      );
+    } else {
+      packagesContainer.appendChild(
+        el('p', {
+          className: 'text-sm text-slate-500 dark:text-slate-400 py-8 text-center',
+          text: t(lang, 'noProductsFound'),
+        })
+      );
+    }
+  };
+
+  renderLevel3Packages();
+
+  const packageSearchInput = el('input', {
+    type: 'search',
+    value: level3SearchQuery,
+    placeholder: t(lang, 'quickPackageSearch'),
+    className:
+      'w-full rounded-xl border border-rose-200 dark:border-rose-400/25 bg-white/95 dark:bg-slate-900/95 ps-10 pe-4 py-2.5 text-sm text-slate-900 dark:text-white placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-rose-500',
+    onInput: (e) => {
+      level3SearchQuery = e.target.value;
+      renderLevel3Packages();
+    },
+  });
+
+  const availButtonsContainer = el('div', { className: 'flex items-center gap-2 shrink-0' });
+  const renderAvailButtons = () => {
+    clear(availButtonsContainer);
+    for (const opt of [
+      { id: 'all', label: t(lang, 'filterAllItems') },
+      { id: 'available', label: t(lang, 'filterAvailableOnly') },
+    ]) {
+      availButtonsContainer.appendChild(
+        el('button', {
+          type: 'button',
+          className: `px-3.5 py-2.5 rounded-xl text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap ${
+            level3AvailFilter === opt.id
+              ? 'bg-rose-700 text-white shadow-xs'
+              : 'es-sky-card text-slate-700 dark:text-slate-200'
+          }`,
+          text: opt.label,
+          onClick: () => {
+            level3AvailFilter = opt.id;
+            renderAvailButtons();
+            renderLevel3Packages();
+          },
+        })
+      );
+    }
+  };
+  renderAvailButtons();
+
+  return el(
+    'div',
+    { className: 'space-y-6' },
+    buildAncestorsBreadcrumb(),
+
+    // Active Game / Category Header Banner
+    el(
+      'div',
+      { className: 'rounded-2xl es-sky-banner p-4 sm:p-5 flex items-center justify-between gap-4 flex-wrap' },
+      el(
+        'div',
+        { className: 'flex items-center gap-4 min-w-0 flex-1' },
+        el(
+          'div',
+          { className: 'w-20 sm:w-24 aspect-[16/10] rounded-xl overflow-hidden shrink-0 shadow-sm bg-[#16080e]' },
+          renderFullBleedCover(
+            activeNode.image_url || inheritedFallbackImg,
+            lang === 'ar' ? activeNode.name_ar : activeNode.name_en,
+            activeNode.icon_key || 'gamepad',
+            '',
+            { fit: 'contain' }
+          )
+        ),
+        el(
+          'div',
+          { className: 'min-w-0' },
+          el('h1', {
+            className: 'text-lg sm:text-xl font-bold text-slate-900 dark:text-white',
+            text: lang === 'ar' ? activeNode.name_ar : activeNode.name_en,
+          }),
+          el('p', {
+            className: 'text-xs sm:text-sm text-slate-600 dark:text-rose-100/80 mt-1 line-clamp-2',
+            text: lang === 'ar' ? activeNode.description_ar : activeNode.description_en,
+          })
+        )
+      ),
+      parentNode
+        ? el(
+            'button',
+            {
+              type: 'button',
+              className:
+                'inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-white/80 dark:bg-slate-900/75 border border-rose-300/40 text-xs font-bold text-rose-800 dark:text-rose-200 hover:bg-rose-700 hover:text-white transition-colors cursor-pointer shrink-0',
+              onClick: () =>
+                setState({
+                  selectedCategoryId: rootCategory.id,
+                  selectedSubcategoryId: Number(parentNode.id) === Number(rootCategory.id) ? null : parentNode.id,
+                }),
+            },
+            svgIcon(lang === 'ar' ? 'chevron-right' : 'chevron-left', 'w-4 h-4'),
+            el('span', { text: lang === 'ar' ? parentNode.name_ar : parentNode.name_en })
+          )
+        : null
+    ),
+
+    // Sibling categories quick switcher strip at current depth
+    siblingCategories.length > 1
+      ? el(
+          'div',
+          { className: 'flex items-center gap-2 overflow-x-auto pb-1' },
+          ...siblingCategories.map((sub) =>
+            el('button', {
+              type: 'button',
+              className: `px-3.5 py-2 rounded-xl text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
+                Number(activeNode.id) === Number(sub.id)
+                  ? 'bg-rose-700 text-white shadow-xs'
+                  : 'es-sky-card text-slate-700 dark:text-slate-200 hover:text-rose-700 dark:hover:text-rose-300'
+              }`,
+              text: lang === 'ar' ? sub.name_ar : sub.name_en,
+              onClick: () => {
+                level3SearchQuery = '';
+                setState({ selectedCategoryId: rootCategory.id, selectedSubcategoryId: sub.id });
+              },
+            })
+          )
+        )
+      : null,
+
+    // Quick Package Filter Bar
+    el(
+      'div',
+      { className: 'flex flex-col sm:flex-row sm:items-center gap-2.5' },
+      el(
+        'div',
+        { className: 'relative flex-1' },
+        el(
+          'span',
+          { className: 'absolute inset-y-0 start-3.5 flex items-center text-rose-600 dark:text-rose-400 pointer-events-none' },
+          svgIcon('search', 'w-4 h-4')
+        ),
+        packageSearchInput
+      ),
+      availButtonsContainer
+    ),
+
+    packagesContainer
+  );
+}
+
+export function renderProductOrderView() {
+  const { lang, selectedProduct: product, currency, settings, user } = state;
+  if (!product) return renderStorefrontHome();
+
+  const rates = settings.exchange_rates || { USD: 1 };
+  const name = lang === 'ar' ? product.name_ar : product.name_en;
+  const desc = lang === 'ar' ? product.description_ar : product.description_en;
+  const delivery = lang === 'ar' ? product.delivery_time_ar : product.delivery_time_en;
+  const unitLabel = lang === 'ar' ? product.unit_label_ar : product.unit_label_en;
+  const coverUrl = resolveProductImage(product);
+  const available = isProductAvailable(product);
+
+  let requiredFields = [];
+  try {
+    requiredFields = JSON.parse(product.required_fields_json || '[]');
+  } catch {
+    requiredFields = [];
+  }
+
+  const unitPriceUsd = Number(product.effective_price_usd ?? product.price_usd ?? 0);
+
+  // Parse Zein Store qty_values_json configuration:
+  // 'null' -> fixed package (qty=1), array -> discrete allowed quantities, {min,max} -> range
+  let qtyMode = 'range';
+  let discreteQtyValues = [];
+  let rangeMin = Math.max(1, Number(product.min_qty || 1));
+  let rangeMax = Math.max(rangeMin, Number(product.max_qty || 100));
+  const rawQvStr = String(product.qty_values_json ?? '').trim();
+  if (rawQvStr === 'null') {
+    qtyMode = 'fixed';
+    rangeMin = 1;
+    rangeMax = 1;
+  } else if (rawQvStr) {
+    try {
+      const parsedQv = JSON.parse(rawQvStr);
+      if (parsedQv === null) {
+        qtyMode = 'fixed';
+        rangeMin = 1;
+        rangeMax = 1;
+      } else if (Array.isArray(parsedQv)) {
+        const nums = parsedQv
+          .map((v) => Math.floor(Number(v)))
+          .filter((n) => Number.isFinite(n) && n > 0);
+        if (nums.length > 0) {
+          qtyMode = 'discrete';
+          discreteQtyValues = Array.from(new Set(nums));
+          rangeMin = discreteQtyValues[0];
+          rangeMax = discreteQtyValues[discreteQtyValues.length - 1];
+        }
+      } else if (parsedQv && typeof parsedQv === 'object') {
+        const pMin = Math.max(1, Math.floor(Number(parsedQv.min ?? product.min_qty ?? 1) || 1));
+        const pMax = Math.max(pMin, Math.floor(Number(parsedQv.max ?? product.max_qty ?? pMin) || pMin));
+        rangeMin = pMin;
+        rangeMax = pMax;
+      }
+    } catch {
+      // fallback to numeric range
+    }
+  }
+
+  let quantity = qtyMode === 'fixed' ? 1 : qtyMode === 'discrete' ? discreteQtyValues[0] : rangeMin;
+  const fieldInputs = {};
+
+  const totalDisplay = el('span', {
+    className: 'text-xl font-bold font-mono-num text-rose-700 dark:text-rose-400',
+    text: formatMoney(unitPriceUsd * quantity, currency, rates),
+  });
+
+  const usdSubDisplay = el('span', {
+    className: 'text-xs font-mono-num text-slate-500 dark:text-slate-400',
+    text: `(${formatUsdPrecise(unitPriceUsd * quantity)} USD)`,
+  });
+
+  const qtyInput = el('input', {
+    type: 'number',
+    min: rangeMin,
+    max: rangeMax,
+    value: quantity,
+    disabled: !available || qtyMode !== 'range',
+    className:
+      'w-24 text-center rounded-xl border border-rose-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 py-2 text-sm font-bold font-mono-num text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-rose-500 disabled:opacity-50',
+    onInput: (e) => {
+      const val = Math.floor(Number(e.target.value) || rangeMin);
+      quantity = Math.max(rangeMin, Math.min(rangeMax, val));
+      updateTotal();
+    },
+  });
+
+  function updateTotal() {
+    const total = unitPriceUsd * quantity;
+    totalDisplay.textContent = formatMoney(total, currency, rates);
+    usdSubDisplay.textContent = `(${formatUsdPrecise(total)} USD)`;
+  }
+
+  const discreteBtnsContainer = el('div', { className: 'flex flex-wrap gap-2' });
+  const renderDiscreteQtyButtons = () => {
+    clear(discreteBtnsContainer);
+    for (const val of discreteQtyValues) {
+      const isSelected = Number(quantity) === Number(val);
+      discreteBtnsContainer.appendChild(
+        el('button', {
+          type: 'button',
+          disabled: !available,
+          className: `px-3.5 py-2 rounded-xl text-xs font-bold font-mono-num transition-all cursor-pointer whitespace-nowrap disabled:opacity-50 ${
+            isSelected
+              ? 'bg-rose-700 text-white shadow-sm ring-2 ring-rose-400/50'
+              : 'es-sky-card text-slate-800 dark:text-slate-100 hover:border-rose-400'
+          }`,
+          text: String(val),
+          onClick: () => {
+            quantity = val;
+            updateTotal();
+            renderDiscreteQtyButtons();
+          },
+        })
+      );
+    }
+  };
+  if (qtyMode === 'discrete') {
+    renderDiscreteQtyButtons();
+  }
+
+  const errorBanner = el('div', {
+    className:
+      'hidden rounded-xl border border-rose-200 dark:border-rose-900/60 bg-rose-50 dark:bg-rose-950/40 px-4 py-3 text-xs font-medium text-rose-700 dark:text-rose-300',
+  });
+
+  const handleOrderSubmit = async (e) => {
+    e.preventDefault();
+    errorBanner.classList.add('hidden');
+
+    if (!available) {
+      showToast(t(lang, 'unavailableNotice'), 'error');
+      return;
+    }
+
+    if (!user) {
+      navigate('register');
+      return;
+    }
+
+    const customerInputs = {};
+    for (const f of requiredFields) {
+      customerInputs[f.key] = fieldInputs[f.key]?.value?.trim() || '';
+    }
+
+    try {
+      const res = await apiFetch('/api/orders', {
+        method: 'POST',
+        body: {
+          product_id: product.id,
+          quantity,
+          customer_inputs: customerInputs,
+        },
+      });
+      setState({
+        user: res.user,
+        modal: { type: 'order-receipt', data: res.order },
+      });
+      showToast(t(lang, 'orderConfirmedTitle'), 'success');
+    } catch (err) {
+      errorBanner.textContent = err.message;
+      errorBanner.classList.remove('hidden');
+      setState({ modal: { type: 'order-failed', data: { message: err.message } } });
+    }
+  };
+
+  return el(
+    'div',
+    { className: 'space-y-6' },
+    el(
+      'button',
+      {
+        type: 'button',
+        className:
+          'inline-flex items-center gap-1.5 text-xs font-semibold text-rose-700 dark:text-rose-400 hover:underline cursor-pointer',
+        onClick: () => {
+          const targetCat = product.category_id || state.selectedSubcategoryId || state.selectedCategoryId;
+          const chain = targetCat ? getCategoryAncestors(state.categories, targetCat) : [];
+          if (chain.length > 0) {
+            const root = chain[0];
+            navigate('category', {
+              categoryId: root.id,
+              subcategoryId: Number(targetCat) !== Number(root.id) ? targetCat : null,
+              product: null,
+            });
+          } else {
+            navigate('store', { product: null });
+          }
+        },
+      },
+      svgIcon(lang === 'ar' ? 'chevron-right' : 'chevron-left', 'w-4 h-4'),
+      el('span', { text: t(lang, 'backToCategory') })
+    ),
+
+    el(
+      'div',
+      { className: 'grid grid-cols-1 lg:grid-cols-12 gap-6 items-start' },
+      // Left/Start Product Details Card
+      el(
+        'div',
+        {
+          className: 'lg:col-span-5 rounded-2xl es-sky-card overflow-hidden',
+        },
+        el(
+          'div',
+          { className: 'w-full aspect-[16/9] overflow-hidden' },
+          renderFullBleedCover(coverUrl, name, 'package', '')
+        ),
+        el(
+          'div',
+          { className: 'p-6 space-y-5' },
+          el(
+            'div',
+            { className: 'space-y-2' },
+            el('p', {
+              className: 'text-xs font-medium text-slate-500 dark:text-rose-200/75',
+              text: `${lang === 'ar' ? product.category_name_ar : product.category_name_en} · ${delivery}`,
+            }),
+            el('h1', {
+              className: 'text-xl font-bold text-slate-900 dark:text-white',
+              text: name,
+            }),
+            el(
+              'div',
+              { className: 'flex items-center gap-1.5 text-xs font-semibold' },
+              el('span', {
+                className: `w-2 h-2 rounded-full ${available ? 'bg-emerald-500' : 'bg-rose-500'}`,
+              }),
+              el('span', {
+                className: available
+                  ? 'text-emerald-700 dark:text-emerald-400'
+                  : 'text-rose-700 dark:text-rose-400',
+                text: available ? t(lang, 'availableForPurchase') : t(lang, 'unavailableNow'),
+              })
+            )
+          ),
+          renderSafeRichText(
+            el('div', {
+              className: 'text-sm text-slate-600 dark:text-slate-300 leading-relaxed space-y-1',
+            }),
+            desc
+          ),
+          el(
+            'div',
+            {
+              className:
+                'pt-4 border-t border-rose-200/50 dark:border-rose-400/15 grid grid-cols-2 gap-4 text-xs',
+            },
+            el(
+              'div',
+              {},
+              el('p', { className: 'text-slate-500 dark:text-slate-400', text: t(lang, 'price') }),
+              el(
+                'div',
+                { className: 'flex flex-wrap items-baseline gap-2 mt-0.5' },
+                el('p', {
+                  className: 'text-base font-bold font-mono-num text-rose-700 dark:text-rose-400',
+                  text: `${formatMoney(unitPriceUsd, currency, rates)} / ${unitLabel}`,
+                }),
+                Number(product.base_price_usd ?? product.price_usd ?? 0) > unitPriceUsd
+                  ? el('span', {
+                      className: 'text-xs font-mono-num text-slate-400 line-through',
+                      text: formatMoney(Number(product.base_price_usd ?? product.price_usd ?? 0), currency, rates),
+                    })
+                  : null
+              )
+            ),
+            el(
+              'div',
+              {},
+              el('p', {
+                className: 'text-slate-500 dark:text-slate-400',
+                text: t(lang, 'deliveryTime'),
+              }),
+              el('p', {
+                className: 'text-sm font-semibold text-slate-900 dark:text-white mt-0.5',
+                text: delivery,
+              })
+            )
+          )
+        )
+      ),
+
+      // Right/End Order Form Module
+      el(
+        'form',
+        {
+          className: 'lg:col-span-7 rounded-2xl es-sky-card p-6 space-y-5',
+          onSubmit: handleOrderSubmit,
+        },
+        errorBanner,
+
+        !available
+          ? el('div', {
+              className:
+                'rounded-xl border border-rose-200 dark:border-rose-900/60 bg-rose-50 dark:bg-rose-950/40 px-4 py-3 text-xs font-semibold text-rose-700 dark:text-rose-300',
+              text: t(lang, 'unavailableNotice'),
+            })
+          : null,
+
+        // Dynamic Required Customer Fields
+        ...requiredFields.map((field) => {
+          const input = el('input', {
+            type: field.type || 'text',
+            required: Boolean(field.required),
+            disabled: !available,
+            placeholder: lang === 'ar' ? field.placeholder_ar : field.placeholder_en,
+            className:
+              'w-full rounded-xl border border-rose-200 dark:border-slate-700 bg-white/90 dark:bg-slate-800 px-3.5 py-2.5 text-sm text-slate-900 dark:text-white placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-rose-500 disabled:opacity-50',
+          });
+          fieldInputs[field.key] = input;
+          return el(
+            'div',
+            { className: 'space-y-1.5' },
+            el('label', {
+              className: 'block text-xs font-semibold text-slate-700 dark:text-slate-300',
+              text: lang === 'ar' ? field.label_ar : field.label_en,
+            }),
+            input
+          );
+        }),
+
+        // Quantity Selector (Fixed / Discrete Pills / Range Stepper)
+        qtyMode === 'fixed'
+          ? el(
+              'div',
+              { className: 'space-y-1.5' },
+              el('label', {
+                className: 'block text-xs font-semibold text-slate-700 dark:text-slate-300',
+                text: t(lang, 'quantity'),
+              }),
+              el('div', {
+                className:
+                  'inline-flex items-center gap-2 rounded-xl border border-rose-200/80 dark:border-rose-400/20 bg-rose-50/80 dark:bg-slate-800/70 px-3.5 py-2 text-xs font-bold text-rose-800 dark:text-rose-300',
+                text: lang === 'ar' ? 'باقة ثابتة — الكمية: 1' : 'Fixed Package — Qty: 1',
+              })
+            )
+          : qtyMode === 'discrete'
+            ? el(
+                'div',
+                { className: 'space-y-2' },
+                el('label', {
+                  className: 'block text-xs font-semibold text-slate-700 dark:text-slate-300',
+                  text: lang === 'ar' ? 'اختر الكمية المتاحة:' : 'Select Allowed Quantity:',
+                }),
+                discreteBtnsContainer
+              )
+            : el(
+                'div',
+                { className: 'space-y-1.5' },
+                el('label', {
+                  className: 'block text-xs font-semibold text-slate-700 dark:text-slate-300',
+                  text: `${t(lang, 'quantity')} (${rangeMin} - ${rangeMax})`,
+                }),
+                el(
+                  'div',
+                  { className: 'flex items-center gap-2' },
+                  el('button', {
+                    type: 'button',
+                    disabled: !available,
+                    className:
+                      'w-10 h-10 rounded-xl border border-rose-200 dark:border-slate-700 bg-white/80 dark:bg-slate-800 text-base font-bold text-slate-800 dark:text-white hover:bg-rose-50 dark:hover:bg-slate-700 cursor-pointer disabled:opacity-50',
+                    text: '-',
+                    onClick: () => {
+                      quantity = Math.max(rangeMin, quantity - 1);
+                      qtyInput.value = quantity;
+                      updateTotal();
+                    },
+                  }),
+                  qtyInput,
+                  el('button', {
+                    type: 'button',
+                    disabled: !available,
+                    className:
+                      'w-10 h-10 rounded-xl border border-rose-200 dark:border-slate-700 bg-white/80 dark:bg-slate-800 text-base font-bold text-slate-800 dark:text-white hover:bg-rose-50 dark:hover:bg-slate-700 cursor-pointer disabled:opacity-50',
+                    text: '+',
+                    onClick: () => {
+                      quantity = Math.min(rangeMax, quantity + 1);
+                      qtyInput.value = quantity;
+                      updateTotal();
+                    },
+                  })
+                )
+              ),
+
+        // Total Summary Box
+        el(
+          'div',
+          {
+            className:
+              'rounded-xl bg-rose-50/70 dark:bg-slate-800/70 border border-rose-200/70 dark:border-rose-400/20 p-4 flex items-center justify-between gap-4',
+          },
+          el('span', {
+            className: 'text-sm font-semibold text-slate-700 dark:text-slate-200',
+            text: t(lang, 'totalPrice'),
+          }),
+          el('div', { className: 'text-end' }, totalDisplay, el('div', {}, usdSubDisplay))
+        ),
+
+        // Primary Confirm CTA
+        el('button', {
+          type: 'submit',
+          disabled: !available,
+          className:
+            'w-full py-3.5 px-5 rounded-xl bg-gradient-to-r from-rose-700 to-rose-800 hover:from-rose-600 hover:to-rose-700 disabled:from-slate-400 disabled:to-slate-500 disabled:cursor-not-allowed text-white text-sm font-semibold shadow-sm transition-all cursor-pointer',
+          text: !available
+            ? t(lang, 'unavailableNow')
+            : user
+              ? t(lang, 'confirmPurchase')
+              : t(lang, 'loginToPurchase'),
+        })
+      )
+    ),
+
+    (() => {
+      const siblingPackages = (state.products || []).filter(
+        (p) => Number(p.category_id) === Number(product.category_id)
+      );
+      if (siblingPackages.length <= 1) return null;
+      return el(
+        'section',
+        { className: 'space-y-3.5 pt-2' },
+        el(
+          'div',
+          { className: 'flex items-center justify-between' },
+          el('h2', {
+            className: 'text-base sm:text-lg font-bold text-slate-900 dark:text-white',
+            text: t(lang, 'packagesHeading'),
+          }),
+          el('span', {
+            className: 'text-xs font-mono-num text-rose-700 dark:text-rose-300 font-semibold',
+            text: `${siblingPackages.length} ${t(lang, 'packagesCount')}`,
+          })
+        ),
+        el(
+          'div',
+          { className: getPackageSquareGridClass() },
+          ...siblingPackages.map((pkg) =>
+            renderSquarePackageTile(pkg, coverUrl, { selected: Number(pkg.id) === Number(product.id) })
+          )
+        )
+      );
+    })()
+  );
+}
