@@ -1,0 +1,31 @@
+{
+  "version": 1,
+  "storeName": "JOZEF CARD",
+  "defaultTheme": "light",
+  "homeColumns": 4,
+  "logoUrl": "/assets/aistudio/InShot_20261208_174514243_32c53b9d.png",
+  "colors": {
+    "primary": "#0284C7",
+    "accent": "#0EA5E9",
+    "balance": "#10B981",
+    "background": "#F8FAFC",
+    "surface": "#FFFFFF",
+    "card": "#FFFFFF",
+    "border": "#BAE6FD",
+    "outline": "#0EA5E9",
+    "text": "#0F172A",
+    "muted_text": "#475569",
+    "button_bg": "#0EA5E9",
+    "button_text": "#FFFFFF",
+    "category_title": "#0F172A",
+    "product_title": "#0F172A",
+    "product_price": "#0284C7",
+    "spinner_arc": "#0EA5E9",
+    "spinner_gem": "#0284C7"
+  },
+  "spinner": {
+    "arcColor": "#0EA5E9",
+    "gemColor": "#0284C7",
+    "ringTrackColor": "#E0F2FE"
+  }
+}

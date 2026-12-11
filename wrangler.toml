@@ -1,0 +1,37 @@
+name = "jozef"
+main = "cloudflare/worker.ts"
+compatibility_date = "2025-05-01"
+compatibility_flags = ["nodejs_compat"]
+
+[assets]
+directory = "./dist"
+binding = "ASSETS"
+
+[[d1_databases]]
+binding = "DB"
+database_name = "josef-card-db"
+database_id = "e373beff-2f8b-4865-876f-144055eb1604"
+
+[[r2_buckets]]
+binding = "R2"
+bucket_name = "josef-card-media"
+
+[vars]
+# معرّف حساب Cloudflare R2 وتفاصيل حاوية التخزين الخاصة بمشروع JOZEF CARD
+R2_ACCOUNT_ID = "97f0b677431b98e91f4ceeb90c31856e"
+R2_BUCKET_NAME = "josef-card-media"
+R2_S3_ENDPOINT = "https://97f0b677431b98e91f4ceeb90c31856e.r2.cloudflarestorage.com"
+R2_PUBLIC_URL = ""
+
+# معرّف عميل Google OAuth Web
+GOOGLE_CLIENT_ID = "54214085272-ufcp0f8mlci7ihf12d7tq5e8rrd3hlco.apps.googleusercontent.com"
+
+# ملاحظة أمنية: الأسرار التالية تُضاف عبر Wrangler Secrets ولا تُكتب في wrangler.toml أبداً:
+#   npx wrangler secret put SESSION_SECRET
+#   npx wrangler secret put R2_ACCESS_KEY_ID
+#   npx wrangler secret put R2_SECRET_ACCESS_KEY
+#   npx wrangler secret put R2_API_TOKEN
+#   npx wrangler secret put INITIAL_ADMIN_PASSWORD
+
+[triggers]
+crons = ["*/5 * * * *"]

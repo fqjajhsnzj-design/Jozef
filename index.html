@@ -1,0 +1,97 @@
+<!doctype html>
+<html lang="ar" dir="rtl">
+  <head>
+    <meta charset="UTF-8" />
+    <meta http-equiv="X-UA-Compatible" content="IE=edge" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+    <meta name="theme-color" content="#FFFFFF" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-title" content="JOZEF CARD" />
+    <meta name="format-detection" content="telephone=no, date=no, address=no, email=no" />
+    <title>JOZEF CARD — المتجر الرقمي المتكامل</title>
+    <meta name="description" content="JOZEF CARD — متجر إلكتروني متكامل للبطاقات الرقمية وشحن الألعاب والخدمات الإلكترونية والمحفظة." />
+    <meta property="og:title" content="JOZEF CARD — المتجر الرقمي المتكامل" />
+    <meta property="og:description" content="JOZEF CARD — متجر إلكتروني متكامل للبطاقات الرقمية وشحن الألعاب والخدمات الإلكترونية والمحفظة." />
+    <meta property="og:type" content="website" />
+    <meta property="og:image" content="/assets/aistudio/InShot_20261208_174514243_32c53b9d.png" />
+    <meta name="twitter:card" content="summary_large_image" />
+    <link rel="icon" type="image/png" href="/assets/aistudio/InShot_20261208_174514243_32c53b9d.png" />
+    <link rel="apple-touch-icon" href="/assets/aistudio/InShot_20261208_174514243_32c53b9d.png" />
+    <style id="jozef-critical-theme">
+      :root {
+        --es-primary: #0284C7;
+        --es-accent: #0EA5E9;
+        --es-balance: #10B981;
+        --es-bg: #F8FAFC;
+        --es-surface: #FFFFFF;
+        --es-card: #FFFFFF;
+        --es-border: #BAE6FD;
+        --es-outline: #0EA5E9;
+        --es-text: #0F172A;
+        --es-muted-text: #475569;
+        --es-btn-bg: #0EA5E9;
+        --es-btn-text: #FFFFFF;
+        --es-cat-title: #0F172A;
+        --es-prod-title: #0F172A;
+        --es-prod-price: #0284C7;
+        --es-spinner-arc: #0EA5E9;
+        --es-spinner-gem: #0284C7;
+        --es-spinner-track: #E0F2FE;
+        color-scheme: light;
+      }
+      html, body {
+        background-color: #F8FAFC;
+        color: #0F172A;
+      }
+      html.dark {
+        --es-bg: #05070B;
+        --es-surface: #0B0F17;
+        --es-card: #111827;
+        --es-border: #1E293B;
+        --es-outline: #38BDF8;
+        --es-text: #F8FAFC;
+        --es-muted-text: #CBD5E1;
+        --es-btn-bg: #0EA5E9;
+        --es-btn-text: #FFFFFF;
+        --es-cat-title: #FFFFFF;
+        --es-prod-title: #FFFFFF;
+        --es-prod-price: #38BDF8;
+        --es-spinner-arc: #0EA5E9;
+        --es-spinner-gem: #38BDF8;
+        --es-spinner-track: #1E293B;
+        color-scheme: dark;
+      }
+      html.dark, html.dark body {
+        background-color: #05070B;
+        color: #F8FAFC;
+      }
+    </style>
+    <script>
+      (function () {
+        try {
+          var saved = localStorage.getItem('extra_theme_v4');
+          if (saved !== 'dark' && saved !== 'light') {
+            saved = 'light';
+            localStorage.setItem('extra_theme_v4', 'light');
+          }
+          var isDark = saved === 'dark';
+          var root = document.documentElement;
+          root.classList.toggle('dark', isDark);
+          root.style.colorScheme = isDark ? 'dark' : 'light';
+          var meta = document.querySelector('meta[name="theme-color"]');
+          if (meta) meta.setAttribute('content', isDark ? '#05070B' : '#FFFFFF');
+        } catch (e) {}
+      })();
+    </script>
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans+Arabic:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap"
+      rel="stylesheet"
+    />
+  </head>
+  <body class="bg-[#F8FAFC] text-slate-900 dark:bg-[#05070B] dark:text-white antialiased selection:bg-[#0EA5E9] selection:text-white">
+    <div id="root"></div>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>

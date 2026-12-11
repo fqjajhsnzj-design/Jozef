@@ -1,0 +1,6 @@
+{
+  "name": "Extra Store",
+  "description": "Extra Store — متجر إلكتروني متكامل للخدمات الرقمية والبطاقات وشحن الألعاب والمحفظة الإلكترونية مع لوحة إدارة شاملة ودعم RTL والوضعين الفاتح والداكن.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
