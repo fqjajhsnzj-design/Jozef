@@ -94,6 +94,7 @@ function migrateDatabase(): void {
   ensureColumn('users', 'google_id', "TEXT NOT NULL DEFAULT ''");
   db.exec('CREATE INDEX IF NOT EXISTS idx_users_google_id ON users(google_id);');
   ensureColumn('users', 'debit_balance_usd', 'REAL NOT NULL DEFAULT 0.0');
+  ensureColumn('users', 'sandbox_balance_usd', 'REAL NOT NULL DEFAULT 0.0');
   ensureColumn('users', 'debit_enabled', 'INTEGER NOT NULL DEFAULT 0');
   ensureColumn('users', 'debit_limit_usd', 'REAL NOT NULL DEFAULT 0.0');
   ensureColumn('users', 'vip_tier_id', 'INTEGER');
@@ -107,6 +108,11 @@ function migrateDatabase(): void {
   ensureColumn('users', 'totp_secret', "TEXT NOT NULL DEFAULT ''");
   ensureColumn('users', 'pin_enabled', 'INTEGER NOT NULL DEFAULT 0');
   ensureColumn('users', 'pin_hash', "TEXT NOT NULL DEFAULT ''");
+  ensureColumn('users', 'telegram_chat_id', "TEXT NOT NULL DEFAULT ''");
+  ensureColumn('users', 'telegram_username', "TEXT NOT NULL DEFAULT ''");
+  ensureColumn('users', 'telegram_link_token', "TEXT NOT NULL DEFAULT ''");
+  ensureColumn('users', 'telegram_notify_enabled', 'INTEGER NOT NULL DEFAULT 1');
+  db.exec('CREATE INDEX IF NOT EXISTS idx_users_telegram_chat ON users(telegram_chat_id);');
 
   ensureColumn('categories', 'external_provider_id', 'INTEGER');
   ensureColumn('categories', 'external_category_id', "TEXT NOT NULL DEFAULT ''");
@@ -157,8 +163,10 @@ function migrateDatabase(): void {
   ensureColumn('deposits', 'sam_pay_url', "TEXT NOT NULL DEFAULT ''");
   ensureColumn('deposits', 'sam_tx_id', "TEXT NOT NULL DEFAULT ''");
   ensureColumn('deposits', 'sam_status', "TEXT NOT NULL DEFAULT ''");
+  ensureColumn('deposits', 'is_test', 'INTEGER NOT NULL DEFAULT 0');
   db.exec('CREATE INDEX IF NOT EXISTS idx_deposits_sam_invoice ON deposits(sam_invoice_id);');
   db.exec('CREATE INDEX IF NOT EXISTS idx_deposits_sam_tx ON deposits(sam_tx_id);');
+  db.exec('CREATE INDEX IF NOT EXISTS idx_deposits_is_test ON deposits(is_test, id DESC);');
   db.exec(`
     CREATE TABLE IF NOT EXISTS verified_deposit_transactions (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -173,6 +181,7 @@ function migrateDatabase(): void {
       fee_amount_usd REAL NOT NULL DEFAULT 0.0,
       net_amount_usd REAL NOT NULL DEFAULT 0.0,
       status TEXT NOT NULL DEFAULT 'verified',
+      is_test INTEGER NOT NULL DEFAULT 0,
       created_at TEXT NOT NULL DEFAULT (datetime('now')),
       UNIQUE(transaction_ref, deposit_method_id)
     );
@@ -180,9 +189,13 @@ function migrateDatabase(): void {
       ON verified_deposit_transactions(sam_tx_id) WHERE sam_tx_id != '';
     CREATE INDEX IF NOT EXISTS idx_verified_tx_ref_lookup
       ON verified_deposit_transactions(transaction_ref);
+  `);
+  ensureColumn('verified_deposit_transactions', 'is_test', 'INTEGER NOT NULL DEFAULT 0');
+  db.exec('CREATE INDEX IF NOT EXISTS idx_verified_tx_is_test ON verified_deposit_transactions(is_test);');
+  db.exec(`
     INSERT OR IGNORE INTO verified_deposit_transactions (
       transaction_ref, sam_tx_id, deposit_method_id, user_id, deposit_id,
-      original_amount, currency, fee_percent, fee_amount_usd, net_amount_usd, status, created_at
+      original_amount, currency, fee_percent, fee_amount_usd, net_amount_usd, status, is_test, created_at
     )
     SELECT
       COALESCE(NULLIF(TRIM(reference_code), ''), NULLIF(TRIM(sam_tx_id), ''), 'dep-' || id),
@@ -196,6 +209,7 @@ function migrateDatabase(): void {
       COALESCE(fee_amount_usd, 0),
       COALESCE(amount_usd, 0),
       'verified',
+      COALESCE(is_test, 0),
       created_at
     FROM deposits
     WHERE status = 'approved'
@@ -240,6 +254,26 @@ function migrateDatabase(): void {
   ensureColumn('wallet_transactions', 'sam_pay_url', "TEXT NOT NULL DEFAULT ''");
   ensureColumn('wallet_transactions', 'sam_tx_id', "TEXT NOT NULL DEFAULT ''");
   ensureColumn('wallet_transactions', 'sam_status', "TEXT NOT NULL DEFAULT ''");
+  ensureColumn('wallet_transactions', 'is_test', 'INTEGER NOT NULL DEFAULT 0');
+  ensureColumn('notifications', 'is_test', 'INTEGER NOT NULL DEFAULT 0');
+  db.exec('CREATE INDEX IF NOT EXISTS idx_wallet_tx_is_test ON wallet_transactions(is_test, id DESC);');
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS auto_deposit_test_runs (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      triggered_by_user_id INTEGER,
+      method_id INTEGER,
+      method_name TEXT NOT NULL DEFAULT '',
+      provider TEXT NOT NULL DEFAULT 'shamcash',
+      mode TEXT NOT NULL DEFAULT 'suite',
+      overall_status TEXT NOT NULL DEFAULT 'passed',
+      passed_count INTEGER NOT NULL DEFAULT 0,
+      failed_count INTEGER NOT NULL DEFAULT 0,
+      duration_ms INTEGER NOT NULL DEFAULT 0,
+      report_json TEXT NOT NULL DEFAULT '{}',
+      created_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+    CREATE INDEX IF NOT EXISTS idx_auto_deposit_test_runs_created ON auto_deposit_test_runs(created_at DESC);
+  `);
 
   ensureColumn('providers', 'provider_type', "TEXT NOT NULL DEFAULT 'zein_store'");
   ensureColumn('providers', 'auth_type', "TEXT NOT NULL DEFAULT 'api_token'");
@@ -263,6 +297,26 @@ function migrateDatabase(): void {
       retry_after_sec INTEGER NOT NULL DEFAULT 0,
       updated_at TEXT NOT NULL DEFAULT (datetime('now'))
     );
+  `);
+
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS smart_alert_logs (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      alert_type TEXT NOT NULL,
+      severity TEXT NOT NULL DEFAULT 'info',
+      target_channel TEXT NOT NULL DEFAULT 'telegram_admin',
+      provider_id INTEGER,
+      order_id INTEGER,
+      user_id INTEGER,
+      title TEXT NOT NULL,
+      message TEXT NOT NULL,
+      status TEXT NOT NULL DEFAULT 'sent',
+      error_text TEXT NOT NULL DEFAULT '',
+      dedupe_key TEXT NOT NULL DEFAULT '',
+      created_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+    CREATE INDEX IF NOT EXISTS idx_smart_alerts_dedupe_time ON smart_alert_logs(dedupe_key, created_at);
+    CREATE INDEX IF NOT EXISTS idx_smart_alerts_created ON smart_alert_logs(created_at DESC);
   `);
 
   // Clamp any oversized external provider integers so node:sqlite never throws RangeError (> Number.MAX_SAFE_INTEGER)

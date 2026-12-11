@@ -58,6 +58,16 @@ export function buildAdminNavGroups(ctx) {
       title_en: 'Finance & Payments',
       items: [
         { id: 'payment-methods', perm: 'finance', icon: 'credit-card', label_ar: 'طرق الدفع', label_en: 'Payment Methods' },
+        {
+          id: 'auto-deposit-test',
+          perm: 'finance',
+          icon: 'shield',
+          label_ar: 'اختبار الإيداع التلقائي',
+          label_en: 'Auto-Deposit Sandbox',
+          ...(state.adminAutoDepositSandbox?.config?.enabled
+            ? { badgeText: 'DRY-RUN', badgeActive: true }
+            : {}),
+        },
         { id: 'store-cards', perm: 'finance', icon: 'gift', label_ar: 'بطاقات المتجر', label_en: 'Store Cards' },
         { id: 'currencies', perm: 'catalog', icon: 'coins', label_ar: 'العملات', label_en: 'Currencies' },
         { id: 'profits', perm: 'finance', icon: 'wallet', label_ar: 'سجل الأرباح', label_en: 'Profit Ledger' },
@@ -123,6 +133,19 @@ export function buildAdminNavGroups(ctx) {
       title_ar: 'الإدارة والأمان والإعدادات',
       title_en: 'Security & Settings',
       items: [
+        {
+          id: 'smart-alerts',
+          perm: 'settings',
+          icon: 'bell',
+          label_ar: 'التنبيهات الذكية',
+          label_en: 'Smart Alerts',
+          ...(Number(state.adminSmartAlerts?.summary?.stale_pending_orders || 0) > 0
+            ? {
+                count: Number(state.adminSmartAlerts.summary.stale_pending_orders),
+                highlightWhenNonZero: true,
+              }
+            : {}),
+        },
         { id: 'subadmins', perm: 'settings', icon: 'user-check', label_ar: 'حسابات الإدارة', label_en: 'Admin Team' },
         { id: '2fa', perm: null, icon: 'shield', label_ar: 'التحقق بخطوتين (2FA)', label_en: 'Two-Factor Auth' },
         { id: 'settings', perm: 'settings', icon: 'wrench', label_ar: 'الإعدادات', label_en: 'Settings' },
@@ -171,6 +194,7 @@ function buildSidebarInner({ groups, activeTab, isMobileDrawer }) {
       const labelText = isAr ? item.label_ar : item.label_en;
       const hasCount = typeof item.count === 'number';
       const countText = hasCount ? String(item.count) : '';
+      const hasBadgeText = Boolean(item.badgeText);
 
       const btn = el(
         'button',
@@ -200,18 +224,27 @@ function buildSidebarInner({ groups, activeTab, isMobileDrawer }) {
           ),
           el('span', { className: 'truncate whitespace-nowrap', text: labelText })
         ),
-        hasCount
+        hasBadgeText
           ? el('span', {
-              className: `font-mono-num text-[11px] font-bold shrink-0 ${
+              className: `font-mono-num text-[9px] font-bold px-1.5 py-0.5 rounded shrink-0 ${
                 isActive
-                  ? 'text-white'
-                  : item.highlightWhenNonZero && item.count > 0
-                    ? 'text-amber-600 dark:text-amber-400'
-                    : 'text-slate-400 dark:text-slate-500'
+                  ? 'bg-white/20 text-white'
+                  : 'bg-amber-100 dark:bg-amber-950/60 text-amber-800 dark:text-amber-300 border border-amber-300 dark:border-amber-700'
               }`,
-              text: countText,
+              text: item.badgeText,
             })
-          : null
+          : hasCount
+            ? el('span', {
+                className: `font-mono-num text-[11px] font-bold shrink-0 ${
+                  isActive
+                    ? 'text-white'
+                    : item.highlightWhenNonZero && item.count > 0
+                      ? 'text-amber-600 dark:text-amber-400'
+                      : 'text-slate-400 dark:text-slate-500'
+                }`,
+                text: countText,
+              })
+            : null
       );
 
       itemEntries.push({

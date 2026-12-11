@@ -45,6 +45,8 @@ import {
   renderSocialTab,
   renderTwoFactorTab,
 } from './admin/AdminSocialSecurityTab.js';
+import { renderSmartAlertsTab } from './admin/AdminSmartAlertsTab.js';
+import { renderAutoDepositTestTab } from './admin/AdminAutoDepositTestTab.js';
 
 function getCategoryDescendantIds(categories, rootId) {
   const result = new Set();
@@ -3877,6 +3879,8 @@ export function renderAdminView() {
         return renderRechargesExtendedTab();
       case 'payment-methods':
         return renderPaymentMethodsTab();
+      case 'auto-deposit-test':
+        return renderAutoDepositTestTab();
       case 'store-cards':
         return renderStoreCardsTab();
       case 'categories':
@@ -3925,6 +3929,8 @@ export function renderAdminView() {
         return renderSocialTab();
       case 'order-messages':
         return renderOrderMessagesTab();
+      case 'smart-alerts':
+        return renderSmartAlertsTab();
       case 'subadmins':
         return renderSubAdminsTab();
       case '2fa':

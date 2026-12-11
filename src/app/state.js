@@ -157,6 +157,29 @@ export const state = {
   adminSocialLinks: [],
   adminNewsTicker: [],
   adminSubadmins: [],
+  adminSmartAlerts: {
+    config: null,
+    summary: { sent_24h: 0, failed_24h: 0, stale_pending_orders: 0 },
+    logs: [],
+  },
+  adminAutoDepositSandbox: {
+    config: { enabled: false, env_forced: false, env_locked: false, is_production: false, updated_at: '' },
+    stats: {
+      test_deposits_count: 0,
+      test_wallet_tx_count: 0,
+      test_locks_count: 0,
+      total_sandbox_balance_usd: 0,
+      test_runs_count: 0,
+    },
+    test_runs: [],
+    payment_methods: [],
+    users: [],
+    recent_test_deposits: [],
+    lastReport: null,
+    lastSimResult: null,
+    selectedRunId: null,
+  },
+  userTelegramInfo: null,
 
   adminTab: 'overview',
   adminOrdersFilter: { status: 'all', search: '' },
@@ -590,11 +613,15 @@ export async function navigate(route, extra = {}) {
     }
   } else if (route === 'notifications' && state.user) {
     try {
-      const n = await apiFetch('/api/notifications');
+      const [n, tg] = await Promise.all([
+        apiFetch('/api/notifications'),
+        apiFetch('/api/user/telegram', { silent: true }).catch(() => null),
+      ]);
       const notifs = n.notifications || [];
       setState({
         userNotifications: notifs,
         unreadNotificationsCount: notifs.filter((item) => !item.is_read).length,
+        ...(tg ? { userTelegramInfo: tg } : {}),
       });
     } catch (e) {
       showToast(e.message, 'error');
@@ -681,6 +708,8 @@ export async function loadAdminData() {
       socLinks,
       nTicker,
       subAdms,
+      smartAlrt,
+      adSandbox,
       bootFresh,
     ] = await Promise.all([
       safeGet('analytics', '/api/admin/overview', { stats: null }),
@@ -714,6 +743,25 @@ export async function loadAdminData() {
       safeGet('settings', '/api/admin/social-links', { social_links: [], floating_social_enabled: state.floatingSocialEnabled }),
       safeGet('settings', '/api/admin/news-ticker', { news_ticker: [] }),
       safeGet('settings', '/api/admin/subadmins', { admins: [] }),
+      safeGet('settings', '/api/admin/smart-alerts', {
+        config: null,
+        summary: { sent_24h: 0, failed_24h: 0, stale_pending_orders: 0 },
+        logs: [],
+      }),
+      safeGet('finance', '/api/admin/auto-deposit-sandbox', {
+        config: { enabled: false, env_forced: false, env_locked: false, is_production: false, updated_at: '' },
+        stats: {
+          test_deposits_count: 0,
+          test_wallet_tx_count: 0,
+          test_locks_count: 0,
+          total_sandbox_balance_usd: 0,
+          test_runs_count: 0,
+        },
+        test_runs: [],
+        payment_methods: [],
+        users: [],
+        recent_test_deposits: [],
+      }),
       apiFetch('/api/bootstrap', { silent: true }).catch(() => null),
     ]);
 
@@ -773,6 +821,20 @@ export async function loadAdminData() {
       adminNewsTicker: nTicker.news_ticker || [],
       newsTicker: bootFresh?.news_ticker || (nTicker.news_ticker || []).filter((n) => n.is_active),
       adminSubadmins: subAdms.admins || [],
+      adminSmartAlerts: {
+        config: smartAlrt?.config || null,
+        summary: smartAlrt?.summary || { sent_24h: 0, failed_24h: 0, stale_pending_orders: 0 },
+        logs: smartAlrt?.logs || [],
+      },
+      adminAutoDepositSandbox: {
+        ...state.adminAutoDepositSandbox,
+        config: adSandbox?.config || state.adminAutoDepositSandbox.config,
+        stats: adSandbox?.stats || state.adminAutoDepositSandbox.stats,
+        test_runs: Array.isArray(adSandbox?.test_runs) ? adSandbox.test_runs : [],
+        payment_methods: Array.isArray(adSandbox?.payment_methods) ? adSandbox.payment_methods : [],
+        users: Array.isArray(adSandbox?.users) ? adSandbox.users : [],
+        recent_test_deposits: Array.isArray(adSandbox?.recent_test_deposits) ? adSandbox.recent_test_deposits : [],
+      },
     });
     const effectiveLogo =
       String(latestSettings?.site_logo_url || '').trim() ||

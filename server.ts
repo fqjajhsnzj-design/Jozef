@@ -31,6 +31,7 @@ import {
   isSafeUrl,
   maybeUpgradeUserVipTier,
   normalizeUserDiscountPercent,
+  registerSmartAlertHooks,
   resolveVipPricingContext,
   sanitizeUser,
   syncExternalProviderOrderStatus,
@@ -42,6 +43,24 @@ import {
   validateUserDiscountPercentInput,
   verifyTotpCode,
 } from './server/helpers.ts';
+import {
+  SMART_ALERTS_SETTINGS_KEY,
+  classifyProviderErrorIssueKind,
+  getOrCreateUserTelegramLinkToken,
+  getPublicSmartAlertsFlags,
+  getSmartAlertsConfig,
+  getSmartAlertsSummaryStats,
+  isValidTelegramChatId,
+  listSmartAlertLogs,
+  notifyCustomerOrderTelegram,
+  notifyProviderIssueAlert,
+  runSmartAlertsPeriodicCheck,
+  saveSmartAlertsConfig,
+  sendSmartAlertTest,
+  sendTelegramMessage,
+  syncUserTelegramLinkFromUpdates,
+  toPublicAdminSmartAlertsDto,
+} from './server/smartAlerts.ts';
 import {
   extractExternalOrderIdFromResponse,
   parseProviderProtocolConfig,
@@ -64,10 +83,22 @@ import {
   recordSamVerifyDiagnostic,
   resolveSamCredentials,
   roundDecimal,
+  sanitizeDepositMethodForAdmin,
   sanitizeDepositMethodForClient,
   toSamDiagnosticError,
   verifySamInvoice,
 } from './server/samApi.ts';
+import {
+  AUTO_DEPOSIT_SANDBOX_SETTINGS_KEY,
+  cleanupAutoDepositSandboxData,
+  getAutoDepositSandboxConfig,
+  getAutoDepositSandboxStats,
+  listAutoDepositTestRuns,
+  processAutoDepositTransactionVerification,
+  runAutoDepositTestSuite,
+  saveAutoDepositSandboxConfig,
+  simulateSingleAutoDeposit,
+} from './server/autoDepositEngine.ts';
 import {
   checkClientApiRateLimit,
   extractBearerOrApiToken,
@@ -83,6 +114,23 @@ interface AuthedRequest extends Request {
 }
 
 initializeDatabase();
+registerSmartAlertHooks({
+  onOrderFinalized: (orderId) => {
+    void notifyCustomerOrderTelegram(orderId).catch(() => null);
+  },
+  onProviderIssue: ({ providerId, providerName, reason, errorCode, orderCode, orderId }) => {
+    const kind = classifyProviderErrorIssueKind(errorCode || '', reason);
+    void notifyProviderIssueAlert({
+      providerId,
+      providerName,
+      issueKind: kind,
+      reason,
+      errorCode,
+      orderCode,
+      orderId,
+    }).catch(() => null);
+  },
+});
 
 const app = express();
 app.set('trust proxy', 1);
@@ -297,7 +345,8 @@ function resolveAdminPathPermission(subPath: string): AdminPermissionKey | null 
     subPath.startsWith('/recharges') ||
     subPath.startsWith('/payment-methods') ||
     subPath.startsWith('/store-cards') ||
-    subPath.startsWith('/profits')
+    subPath.startsWith('/profits') ||
+    subPath.startsWith('/auto-deposit-sandbox')
   ) {
     return 'finance';
   }
@@ -330,7 +379,8 @@ function resolveAdminPathPermission(subPath: string): AdminPermissionKey | null 
     subPath.startsWith('/appearance') ||
     subPath.startsWith('/sliders') ||
     subPath.startsWith('/news-ticker') ||
-    subPath.startsWith('/settings')
+    subPath.startsWith('/settings') ||
+    subPath.startsWith('/smart-alerts')
   ) {
     return 'settings';
   }
@@ -420,7 +470,7 @@ app.get('/api/bootstrap', (req: AuthedRequest, res) => {
     ? (
         db
           .prepare(
-            'SELECT COUNT(*) as cnt FROM notifications WHERE (user_id IS NULL OR user_id = ?) AND is_read = 0'
+            'SELECT COUNT(*) as cnt FROM notifications WHERE (user_id IS NULL OR user_id = ?) AND is_read = 0 AND COALESCE(is_test, 0) = 0'
           )
           .get(req.user.id) as { cnt: number }
       ).cnt
@@ -433,12 +483,19 @@ app.get('/api/bootstrap', (req: AuthedRequest, res) => {
       DEFAULT_GOOGLE_CLIENT_ID
   ).trim();
 
+  const publicAlertFlags = getPublicSmartAlertsFlags();
+  const sandboxCfg = getAutoDepositSandboxConfig();
   const publicSettings: Record<string, unknown> = {
     ...settings,
     google_client_id: effectiveGoogleClientId,
+    customer_telegram_notify_enabled: publicAlertFlags.customer_telegram_notify_enabled,
+    telegram_bot_username: publicAlertFlags.telegram_bot_username,
+    auto_deposit_simulation_active: Boolean(sandboxCfg.env_forced),
   };
   delete publicSettings.sam_api_key;
   delete publicSettings.sam_api_token;
+  delete publicSettings[SMART_ALERTS_SETTINGS_KEY];
+  delete publicSettings[AUTO_DEPOSIT_SANDBOX_SETTINGS_KEY];
 
   res.json({
     store_name: String(settings.store_name || 'JOZEF CARD'),
@@ -1221,6 +1278,88 @@ app.post('/api/user/api-token/regenerate', requireAuth, (req: AuthedRequest, res
   res.json({ api_token: newToken });
 });
 
+app.get('/api/user/telegram', requireAuth, (req: AuthedRequest, res: Response) => {
+  const flags = getPublicSmartAlertsFlags();
+  const linkToken = getOrCreateUserTelegramLinkToken(req.user!.id);
+  res.json({
+    enabled: flags.customer_telegram_notify_enabled,
+    bot_username: flags.telegram_bot_username,
+    telegram_chat_id: req.user!.telegram_chat_id || '',
+    telegram_username: req.user!.telegram_username || '',
+    telegram_notify_enabled:
+      req.user!.telegram_notify_enabled === undefined ? true : Boolean(req.user!.telegram_notify_enabled),
+    link_token: linkToken,
+  });
+});
+
+app.patch('/api/user/telegram', requireAuth, (req: AuthedRequest, res: Response) => {
+  const hasChatField = req.body?.telegram_chat_id !== undefined;
+  const rawChat = hasChatField ? String(req.body.telegram_chat_id || '').trim() : req.user!.telegram_chat_id || '';
+  if (hasChatField && rawChat && !isValidTelegramChatId(rawChat)) {
+    res.status(400).json({ error: 'معرف Telegram Chat ID غير صالح (يجب أن يتكون من أرقام فقط مثل 123456789)' });
+    return;
+  }
+
+  const nextNotifyEnabled =
+    req.body?.telegram_notify_enabled !== undefined
+      ? req.body.telegram_notify_enabled
+        ? 1
+        : 0
+      : req.user!.telegram_notify_enabled ?? 1;
+
+  const nextUsername = hasChatField && !rawChat ? '' : req.user!.telegram_username || '';
+  db.prepare(
+    'UPDATE users SET telegram_chat_id = ?, telegram_username = ?, telegram_notify_enabled = ? WHERE id = ?'
+  ).run(rawChat, nextUsername, nextNotifyEnabled, req.user!.id);
+
+  const updated = db.prepare('SELECT * FROM users WHERE id = ?').get(req.user!.id) as unknown as AuthUser;
+  res.json({ ok: true, user: sanitizeUser(updated) });
+});
+
+app.post('/api/user/telegram/sync', requireAuth, async (req: AuthedRequest, res: Response) => {
+  const outcome = await syncUserTelegramLinkFromUpdates(req.user!.id);
+  const updated = db.prepare('SELECT * FROM users WHERE id = ?').get(req.user!.id) as unknown as AuthUser;
+  if (!outcome.linked) {
+    res.status(400).json({
+      ok: false,
+      linked: false,
+      error: outcome.error || 'لم يتم العثور على رسالة الربط بعد',
+      user: sanitizeUser(updated),
+    });
+    return;
+  }
+  res.json({
+    ok: true,
+    linked: true,
+    chat_id: outcome.chat_id,
+    username: outcome.username || '',
+    user: sanitizeUser(updated),
+  });
+});
+
+app.post('/api/user/telegram/test', requireAuth, async (req: AuthedRequest, res: Response) => {
+  const cfg = getSmartAlertsConfig();
+  if (!cfg.enabled || !cfg.customer_order_notify_enabled || !cfg.bot_token) {
+    res.status(400).json({ error: 'إشعارات العملاء عبر تيليجرام غير مفعّلة حالياً من الإدارة' });
+    return;
+  }
+  const chatId = String(req.user!.telegram_chat_id || '').trim();
+  if (!isValidTelegramChatId(chatId)) {
+    res.status(400).json({ error: 'يرجى ربط حساب تيليجرام أو إدخال Chat ID أولاً' });
+    return;
+  }
+  const sent = await sendTelegramMessage(
+    cfg.bot_token,
+    chatId,
+    `🔔 رسالة تجريبية من JOZEF CARD\nمرحباً ${req.user!.full_name || req.user!.username}، ستصلك إشعارات حالة طلباتك هنا فورياً.`
+  );
+  if (!sent.ok) {
+    res.status(502).json({ error: sent.error || 'تعذر إرسال الرسالة التجريبية عبر تيليجرام' });
+    return;
+  }
+  res.json({ ok: true });
+});
+
 // Public Storefront Endpoints
 app.get('/api/sliders', (_req, res) => {
   const sliders = db
@@ -1614,6 +1753,8 @@ app.post('/api/orders', requireAuth, async (req: AuthedRequest, res: Response) =
 
     if (!autoCompleted && product.provider_id) {
       await dispatchOrderToExternalProvider(insertedOrderId);
+    } else if (autoCompleted) {
+      void notifyCustomerOrderTelegram(insertedOrderId).catch(() => null);
     }
 
     const createdOrder = db.prepare('SELECT * FROM orders WHERE id = ?').get(insertedOrderId);
@@ -1681,18 +1822,18 @@ app.post('/api/disputes', requireAuth, (req: AuthedRequest, res: Response) => {
 
 app.get('/api/wallet/transactions', requireAuth, (req: AuthedRequest, res: Response) => {
   const transactions = db
-    .prepare('SELECT * FROM wallet_transactions WHERE user_id = ? ORDER BY id DESC LIMIT 200')
+    .prepare('SELECT * FROM wallet_transactions WHERE user_id = ? AND COALESCE(is_test, 0) = 0 ORDER BY id DESC LIMIT 200')
     .all(req.user!.id);
 
   const purchasesRow = db
     .prepare(
-      "SELECT COALESCE(SUM(ABS(amount_usd)), 0) as total FROM wallet_transactions WHERE user_id = ? AND type = 'purchase' AND status = 'approved'"
+      "SELECT COALESCE(SUM(ABS(amount_usd)), 0) as total FROM wallet_transactions WHERE user_id = ? AND type = 'purchase' AND status = 'approved' AND COALESCE(is_test, 0) = 0"
     )
     .get(req.user!.id) as { total: number };
 
   const incomingRow = db
     .prepare(
-      "SELECT COALESCE(SUM(amount_usd), 0) as total FROM wallet_transactions WHERE user_id = ? AND ((type = 'deposit' AND status = 'approved') OR (type = 'admin_adjust' AND amount_usd > 0))"
+      "SELECT COALESCE(SUM(amount_usd), 0) as total FROM wallet_transactions WHERE user_id = ? AND COALESCE(is_test, 0) = 0 AND ((type = 'deposit' AND status = 'approved') OR (type = 'admin_adjust' AND amount_usd > 0))"
     )
     .get(req.user!.id) as { total: number };
 
@@ -1721,7 +1862,7 @@ app.get('/api/deposits', requireAuth, (req: AuthedRequest, res: Response) => {
       `SELECT d.*, dm.name_ar as method_name_ar, dm.name_en as method_name_en, dm.image_url as method_image_url
        FROM deposits d
        LEFT JOIN payment_methods dm ON dm.id = d.deposit_method_id
-       WHERE d.user_id = ?
+       WHERE d.user_id = ? AND COALESCE(d.is_test, 0) = 0
        ORDER BY d.id DESC LIMIT 100`
     )
     .all(req.user!.id);
@@ -1753,60 +1894,6 @@ function isSqliteConstraintError(err: unknown): boolean {
   const msg = String((err as Error)?.message || err || '').toLowerCase();
   const code = String((err as { code?: string })?.code || '').toUpperCase();
   return code.includes('CONSTRAINT') || msg.includes('unique constraint') || msg.includes('constraint failed');
-}
-
-function findExistingVerifiedDeposit(params: {
-  referenceCode?: string;
-  samTxId?: string;
-  methodId?: number;
-}): boolean {
-  const ref = normalizeSamTransactionRef(params.referenceCode);
-  const txId = normalizeSamTransactionRef(params.samTxId);
-  const methodId = Number(params.methodId || 0);
-
-  if (txId) {
-    const lockedByTx = db
-      .prepare("SELECT id FROM verified_deposit_transactions WHERE (sam_tx_id = ? OR transaction_ref = ?) AND status = 'verified' LIMIT 1")
-      .get(txId, txId) as { id: number } | undefined;
-    if (lockedByTx) return true;
-    const legacyTx = db
-      .prepare("SELECT id FROM deposits WHERE sam_tx_id = ? AND status = 'approved' LIMIT 1")
-      .get(txId) as { id: number } | undefined;
-    if (legacyTx) return true;
-  }
-
-  if (ref) {
-    const lockedByRef =
-      methodId > 0
-        ? (db
-            .prepare(
-              `SELECT id FROM verified_deposit_transactions
-               WHERE ((transaction_ref = ? AND (deposit_method_id = ? OR deposit_method_id = 0)) OR sam_tx_id = ?)
-                 AND status = 'verified'
-               LIMIT 1`
-            )
-            .get(ref, methodId, ref) as { id: number } | undefined)
-        : (db
-            .prepare(
-              "SELECT id FROM verified_deposit_transactions WHERE (transaction_ref = ? OR sam_tx_id = ?) AND status = 'verified' LIMIT 1"
-            )
-            .get(ref, ref) as { id: number } | undefined);
-    if (lockedByRef) return true;
-
-    const legacyRef =
-      methodId > 0
-        ? (db
-            .prepare(
-              "SELECT id FROM deposits WHERE (sam_tx_id = ? OR (reference_code = ? AND deposit_method_id = ?)) AND status = 'approved' LIMIT 1"
-            )
-            .get(ref, ref, methodId) as { id: number } | undefined)
-        : (db
-            .prepare("SELECT id FROM deposits WHERE (sam_tx_id = ? OR reference_code = ?) AND status = 'approved' LIMIT 1")
-            .get(ref, ref) as { id: number } | undefined);
-    if (legacyRef) return true;
-  }
-
-  return false;
 }
 
 function approvePendingDepositAtomically(params: {
@@ -2083,6 +2170,43 @@ const handleCreateDepositOrRecharge = async (req: AuthedRequest, res: Response):
     const samIdentifier = creds.walletId;
     const verifyMode = String(methodRow.sam_verify_mode || 'both').trim().toLowerCase();
 
+    if (samMode === 'transaction') {
+      const sandboxCfg = getAutoDepositSandboxConfig();
+      const useDryRun =
+        sandboxCfg.env_forced ||
+        (req.user?.role === 'admin' && req.body?.dry_run === true && sandboxCfg.enabled);
+
+      const result = await processAutoDepositTransactionVerification({
+        userId: req.user!.id,
+        methodRow,
+        referenceCodeRaw: referenceCode,
+        localAmountInput: localAmount,
+        usdAmountInput: cleanGrossUsd,
+        currencyCodeInput: depositCurrency,
+        customFields: cleanedCustomFields,
+        note,
+        proofUrl,
+        routeTag: 'POST /api/deposits',
+        dryRun: useDryRun,
+      });
+
+      if (!result.ok) {
+        res.status(result.status).json({ error: result.message });
+        return;
+      }
+
+      res.status(201).json({
+        ok: true,
+        verified: true,
+        is_test: result.isTest,
+        message: result.message,
+        transaction: result.transaction,
+        deposit: result.deposit,
+        user: result.user,
+      });
+      return;
+    }
+
     if (!samToken || !samIdentifier) {
       recordSamVerifyDiagnostic({
         route: 'POST /api/deposits',
@@ -2100,234 +2224,6 @@ const handleCreateDepositOrRecharge = async (req: AuthedRequest, res: Response):
       });
       res.status(400).json({ error: PUBLIC_DEPOSIT_NOT_FOUND_AR });
       return;
-    }
-
-    if (samMode === 'transaction') {
-      const normalizedRef = normalizeSamTransactionRef(referenceCode).slice(0, 120);
-      if (verifyMode === 'invoice') {
-        res.status(400).json({ error: 'هذه الوسيلة مخصصة للدفع عبر رابط الفاتورة فقط' });
-        return;
-      }
-      if (!normalizedRef) {
-        res.status(400).json({ error: 'يرجى إدخال رقم العملية / المرجع للتحقق' });
-        return;
-      }
-      referenceCode = normalizedRef;
-      if (findExistingVerifiedDeposit({ referenceCode, methodId: paymentMethodId })) {
-        recordSamVerifyDiagnostic({
-          route: 'POST /api/deposits',
-          provider: samProvider,
-          identifier: samIdentifier,
-          methodId: paymentMethodId,
-          transactionRef: referenceCode,
-          expectedAmount: localAmount,
-          expectedCurrency: depositCurrency,
-          outcome: 'duplicate',
-          reasonCode: 'ALREADY_VERIFIED',
-          reasonText: `رقم العملية ${referenceCode} مستخدم ومقفل مسبقاً في verified_deposit_transactions`,
-        });
-        res.status(409).json({ error: 'تم التحقق من رقم العملية هذا واستخدامه مسبقاً' });
-        return;
-      }
-
-      try {
-        const txs = await fetchSamIncomingTransactions({
-          token: samToken,
-          provider: samProvider,
-          identifier: samIdentifier,
-        });
-        const inspection = inspectSamTransactionMatch(txs, referenceCode, localAmount, depositCurrency);
-        const matched = inspection.matched;
-        if (!matched) {
-          recordSamVerifyDiagnostic({
-            route: 'POST /api/deposits',
-            provider: samProvider,
-            identifier: samIdentifier,
-            methodId: paymentMethodId,
-            transactionRef: referenceCode,
-            expectedAmount: localAmount,
-            expectedCurrency: depositCurrency,
-            outcome: 'failed',
-            reasonCode: inspection.reasonCode,
-            reasonText: inspection.reasonText,
-            txCount: inspection.txCount,
-          });
-          res.status(400).json({ error: PUBLIC_DEPOSIT_NOT_FOUND_AR });
-          return;
-        }
-
-        const finalTxId = normalizeSamTransactionRef(matched.id || matched.transactionRef || referenceCode) || referenceCode;
-        if (findExistingVerifiedDeposit({ referenceCode, samTxId: finalTxId, methodId: paymentMethodId })) {
-          recordSamVerifyDiagnostic({
-            route: 'POST /api/deposits',
-            provider: samProvider,
-            identifier: samIdentifier,
-            methodId: paymentMethodId,
-            transactionRef: referenceCode,
-            expectedAmount: localAmount,
-            expectedCurrency: depositCurrency,
-            outcome: 'duplicate',
-            reasonCode: 'ALREADY_VERIFIED',
-            reasonText: `الحوالة ${finalTxId} مستخدمة ومقفلة مسبقاً`,
-            txCount: inspection.txCount,
-          });
-          res.status(409).json({ error: 'تم التحقق من هذه الحوالة وإيداع قيمتها مسبقاً' });
-          return;
-        }
-
-        const totalCreditUsd = commission.totalCreditUsd;
-        db.exec('BEGIN IMMEDIATE');
-        if (findExistingVerifiedDeposit({ referenceCode, samTxId: finalTxId, methodId: paymentMethodId })) {
-          db.exec('ROLLBACK');
-          res.status(409).json({ error: 'تم التحقق من هذه الحوالة وإيداع قيمتها مسبقاً' });
-          return;
-        }
-
-        const depRes = db
-          .prepare(
-            `INSERT INTO deposits (user_id, deposit_method_id, payment_method, amount_usd, fee_percent, fee_amount_usd, gross_amount_usd, deposit_currency, local_amount, exchange_rate_used, sam_tx_id, sam_status, reference_code, note, proof_url, custom_fields_json, discount_applied_usd, status, reviewed_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'paid', ?, ?, ?, ?, ?, 'approved', datetime('now'))`
-          )
-          .run(
-            req.user!.id,
-            paymentMethodId,
-            paymentMethod,
-            cleanAmount,
-            feePercent,
-            feeAmountUsd,
-            cleanGrossUsd,
-            depositCurrency,
-            localAmount,
-            rateUsed,
-            finalTxId,
-            referenceCode,
-            note || 'تحقق تلقائي فوري من الحوالة',
-            proofUrl,
-            customFieldsJson,
-            discountAppliedUsd
-          );
-        const depositId = Number(depRes.lastInsertRowid);
-
-        const txRes = db
-          .prepare(
-            `INSERT INTO wallet_transactions (user_id, type, amount_usd, fee_percent, fee_amount_usd, gross_amount_usd, deposit_currency, local_amount, exchange_rate_used, sam_tx_id, sam_status, payment_method, reference_code, status, note, deposit_id, proof_url, custom_fields_json, discount_applied_usd)
-             VALUES (?, 'deposit', ?, ?, ?, ?, ?, ?, ?, ?, 'paid', ?, ?, 'approved', ?, ?, ?, ?, ?)`
-          )
-          .run(
-            req.user!.id,
-            cleanAmount,
-            feePercent,
-            feeAmountUsd,
-            cleanGrossUsd,
-            depositCurrency,
-            localAmount,
-            rateUsed,
-            finalTxId,
-            paymentMethod,
-            referenceCode,
-            note || 'تحقق تلقائي فوري من الحوالة',
-            depositId,
-            proofUrl,
-            customFieldsJson,
-            discountAppliedUsd
-          );
-        const txId = Number(txRes.lastInsertRowid);
-        db.prepare('UPDATE deposits SET wallet_tx_id = ? WHERE id = ?').run(txId, depositId);
-
-        creditUserWalletWithDebtSettlement(req.user!.id, totalCreditUsd);
-
-        db.prepare(
-          `INSERT INTO verified_deposit_transactions (
-            transaction_ref, sam_tx_id, deposit_method_id, user_id, deposit_id,
-            original_amount, currency, fee_percent, fee_amount_usd, net_amount_usd, status
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'verified')`
-        ).run(
-          referenceCode,
-          finalTxId,
-          paymentMethodId,
-          req.user!.id,
-          depositId,
-          localAmount,
-          depositCurrency,
-          feePercent,
-          feeAmountUsd,
-          cleanAmount
-        );
-
-        db.prepare('INSERT INTO notifications (user_id, title, message, is_read) VALUES (?, ?, ?, 0)').run(
-          req.user!.id,
-          'تمت إضافة الرصيد بنجاح ✅',
-          `تم تأكيد الحوالة (${referenceCode}) عبر ${paymentMethod} وإضافة $${formatUsdAmountText(totalCreditUsd)} إلى رصيدك بنجاح${feePercent > 0 ? ` (بعد خصم عمولة ${feePercent}%)` : ''}.`
-        );
-        db.exec('COMMIT');
-
-        recordSamVerifyDiagnostic({
-          route: 'POST /api/deposits',
-          provider: samProvider,
-          identifier: samIdentifier,
-          methodId: paymentMethodId,
-          transactionRef: referenceCode,
-          expectedAmount: localAmount,
-          expectedCurrency: depositCurrency,
-          outcome: 'matched',
-          reasonCode: 'MATCHED',
-          reasonText: inspection.reasonText,
-          txCount: inspection.txCount,
-          netAmountUsd: totalCreditUsd,
-        });
-
-        const tx = db.prepare('SELECT * FROM wallet_transactions WHERE id = ?').get(txId);
-        const deposit = db.prepare('SELECT * FROM deposits WHERE id = ?').get(depositId);
-        const updatedUser = db.prepare('SELECT * FROM users WHERE id = ?').get(req.user!.id) as unknown as AuthUser;
-        res.status(201).json({
-          ok: true,
-          verified: true,
-          message: PUBLIC_DEPOSIT_VERIFIED_AR,
-          transaction: tx,
-          deposit,
-          user: sanitizeUser(updatedUser),
-        });
-        return;
-      } catch (err) {
-        try {
-          db.exec('ROLLBACK');
-        } catch {
-          // ignore
-        }
-        if (isSqliteConstraintError(err)) {
-          recordSamVerifyDiagnostic({
-            route: 'POST /api/deposits',
-            provider: samProvider,
-            identifier: samIdentifier,
-            methodId: paymentMethodId,
-            transactionRef: referenceCode,
-            expectedAmount: localAmount,
-            expectedCurrency: depositCurrency,
-            outcome: 'duplicate',
-            reasonCode: 'UNIQUE_CONSTRAINT',
-            reasonText: 'محاولة إعادة استخدام حوالة مقفلة مسبقاً (SQLite unique constraint)',
-          });
-          res.status(409).json({ error: 'تم التحقق من هذه الحوالة وإيداع قيمتها مسبقاً' });
-          return;
-        }
-        const diag = toSamDiagnosticError(err);
-        recordSamVerifyDiagnostic({
-          route: 'POST /api/deposits',
-          provider: samProvider,
-          identifier: samIdentifier,
-          methodId: paymentMethodId,
-          transactionRef: referenceCode,
-          expectedAmount: localAmount,
-          expectedCurrency: depositCurrency,
-          outcome: 'error',
-          reasonCode: diag.code,
-          reasonText: diag.upstream_message ? `${diag.message} (${diag.upstream_message})` : diag.message,
-          samStatus: diag.status,
-          samCode: diag.code,
-        });
-        res.status(400).json({ error: PUBLIC_DEPOSIT_NOT_FOUND_AR });
-        return;
-      }
     }
 
     // Invoice Mode
@@ -2508,19 +2404,12 @@ app.post('/api/deposits/verify', requireAuth, async (req: AuthedRequest, res: Re
   const methodId = Number(
     req.body?.methodId ?? req.body?.paymentMethodId ?? req.body?.deposit_method_id ?? req.body?.payment_method_id ?? 0
   );
-  const transactionRef = normalizeSamTransactionRef(
-    req.body?.transactionRef ?? req.body?.reference_code ?? req.body?.txId ?? req.body?.reference ?? ''
-  ).slice(0, 120);
+  const transactionRef = req.body?.transactionRef ?? req.body?.reference_code ?? req.body?.txId ?? req.body?.reference ?? '';
   const note = String(req.body?.note || '').trim().slice(0, 300);
   const customFieldsRaw =
     req.body?.custom_fields && typeof req.body.custom_fields === 'object'
       ? (req.body.custom_fields as Record<string, unknown>)
       : {};
-
-  if (!transactionRef) {
-    res.status(400).json({ error: 'يرجى إدخال رقم العملية / المرجع للتحقق' });
-    return;
-  }
 
   let methodRow: Record<string, unknown> | undefined;
   if (methodId > 0) {
@@ -2541,341 +2430,38 @@ app.post('/api/deposits/verify', requireAuth, async (req: AuthedRequest, res: Re
       .get() as Record<string, unknown> | undefined;
   }
 
-  if (methodRow && String(methodRow.sam_verify_mode || 'both').trim().toLowerCase() === 'invoice') {
-    res.status(400).json({ error: 'هذه الوسيلة مخصصة للدفع عبر رابط الفاتورة فقط' });
+  const sandboxCfg = getAutoDepositSandboxConfig();
+  const useDryRun =
+    sandboxCfg.env_forced ||
+    (req.user?.role === 'admin' && req.body?.dry_run === true && sandboxCfg.enabled);
+
+  const result = await processAutoDepositTransactionVerification({
+    userId: req.user!.id,
+    methodRow: methodRow || null,
+    referenceCodeRaw: transactionRef,
+    localAmountInput: req.body?.originalAmount ?? req.body?.local_amount ?? req.body?.amount,
+    usdAmountInput: req.body?.amount_usd,
+    currencyCodeInput: req.body?.currency_code,
+    customFields: customFieldsRaw,
+    note,
+    routeTag: 'POST /api/deposits/verify',
+    dryRun: useDryRun,
+  });
+
+  if (!result.ok) {
+    res.status(result.status).json({ error: result.message });
     return;
   }
 
-  const depositCurrency = String(methodRow?.currency_code || req.body?.currency_code || 'USD').trim().toUpperCase() || 'USD';
-  const rateUsed = resolveCurrencyRateForServer(depositCurrency);
-  const rawOriginalInput = parseDecimal(
-    req.body?.originalAmount ?? req.body?.local_amount ?? req.body?.amount ?? 0
-  );
-  const rawUsdFallback = parseDecimal(req.body?.amount_usd ?? 0);
-
-  let originalLocalAmount = 0;
-  let grossAmountUsd = 0;
-  if (Number.isFinite(rawOriginalInput) && rawOriginalInput > 0) {
-    originalLocalAmount = roundDecimal(rawOriginalInput, 4);
-    grossAmountUsd = roundDecimal(originalLocalAmount / rateUsed, 4);
-  } else if (Number.isFinite(rawUsdFallback) && rawUsdFallback > 0) {
-    grossAmountUsd = roundDecimal(rawUsdFallback, 4);
-    originalLocalAmount = roundDecimal(grossAmountUsd * rateUsed, 4);
-  }
-
-  if (!Number.isFinite(originalLocalAmount) || originalLocalAmount <= 0 || !Number.isFinite(grossAmountUsd) || grossAmountUsd <= 0) {
-    res.status(400).json({ error: 'يرجى إدخال المبلغ المحوّل بشكل صحيح' });
-    return;
-  }
-
-  const cleanedCustomFields: Record<string, string> = {};
-  if (methodRow) {
-    const minAmt = Number(methodRow.min_amount_usd || 0.01);
-    const maxAmt = Math.max(minAmt, Number(methodRow.max_amount_usd || 50000));
-    if (grossAmountUsd < minAmt || grossAmountUsd > maxAmt) {
-      res.status(400).json({ error: `المبلغ المقابل بالدولار يجب أن يكون بين $${minAmt} و $${maxAmt}` });
-      return;
-    }
-    let reqFields: Array<{ key?: string; label?: string; type?: string; required?: boolean }> = [];
-    try {
-      const parsed = JSON.parse(String(methodRow.required_fields_json || '[]'));
-      if (Array.isArray(parsed)) reqFields = parsed;
-    } catch {
-      reqFields = [];
-    }
-    for (const f of reqFields) {
-      const fKey = String(f.key || f.label || '').trim();
-      const fLabel = String(f.label || f.key || '').trim();
-      if (!fKey && !fLabel) continue;
-      const rawVal =
-        customFieldsRaw[fLabel] !== undefined
-          ? customFieldsRaw[fLabel]
-          : customFieldsRaw[fKey] !== undefined
-            ? customFieldsRaw[fKey]
-            : '';
-      const valStr = String(rawVal ?? '').trim().slice(0, 600);
-      if (f.required !== false && !valStr) {
-        res.status(400).json({ error: `يرجى تعبئة الحقل المطلوب: ${fLabel || fKey}` });
-        return;
-      }
-      if (valStr && String(f.type || '').toLowerCase() === 'image' && !isSafeImageOrDataUrl(valStr)) {
-        res.status(400).json({ error: `رابط الصورة للحقل (${fLabel || fKey}) غير صالح` });
-        return;
-      }
-      if (valStr) cleanedCustomFields[fLabel || fKey] = valStr;
-    }
-  }
-  for (const [k, v] of Object.entries(customFieldsRaw)) {
-    const cleanKey = String(k || '').trim().slice(0, 120);
-    const cleanVal = String(v ?? '').trim().slice(0, 600);
-    if (cleanKey && cleanVal && !Object.prototype.hasOwnProperty.call(cleanedCustomFields, cleanKey)) {
-      cleanedCustomFields[cleanKey] = cleanVal;
-    }
-  }
-
-  const effectiveMethodId = Number(methodRow?.id || methodId || 0);
-  const creds = getSamMethodCredentials(methodRow);
-  if (findExistingVerifiedDeposit({ referenceCode: transactionRef, methodId: effectiveMethodId })) {
-    recordSamVerifyDiagnostic({
-      route: 'POST /api/deposits/verify',
-      provider: creds.provider,
-      identifier: creds.walletId,
-      methodId: effectiveMethodId,
-      transactionRef,
-      expectedAmount: originalLocalAmount,
-      expectedCurrency: depositCurrency,
-      outcome: 'duplicate',
-      reasonCode: 'ALREADY_VERIFIED',
-      reasonText: `رقم العملية ${transactionRef} مستخدم ومقفل مسبقاً في verified_deposit_transactions`,
-    });
-    res.status(409).json({ error: 'تم التحقق من رقم العملية هذا واستخدامه مسبقاً' });
-    return;
-  }
-
-  if (!creds.token || !creds.walletId) {
-    recordSamVerifyDiagnostic({
-      route: 'POST /api/deposits/verify',
-      provider: creds.provider,
-      identifier: creds.walletId,
-      methodId: effectiveMethodId,
-      transactionRef,
-      expectedAmount: originalLocalAmount,
-      expectedCurrency: depositCurrency,
-      outcome: 'error',
-      reasonCode: 'MISSING_CREDENTIALS',
-      reasonText: !creds.token
-        ? 'رمز Sam API Token غير مهيأ لهذه الوسيلة أو في الإعدادات'
-        : 'معرف محفظة Sam API غير مهيأ لهذه الوسيلة',
-    });
-    res.status(400).json({ error: PUBLIC_DEPOSIT_NOT_FOUND_AR });
-    return;
-  }
-
-  try {
-    const txs = await fetchSamIncomingTransactions({
-      token: creds.token,
-      provider: creds.provider,
-      identifier: creds.walletId,
-    });
-    const inspection = inspectSamTransactionMatch(txs, transactionRef, originalLocalAmount, depositCurrency);
-    const matched = inspection.matched;
-    if (!matched) {
-      recordSamVerifyDiagnostic({
-        route: 'POST /api/deposits/verify',
-        provider: creds.provider,
-        identifier: creds.walletId,
-        methodId: effectiveMethodId,
-        transactionRef,
-        expectedAmount: originalLocalAmount,
-        expectedCurrency: depositCurrency,
-        outcome: 'failed',
-        reasonCode: inspection.reasonCode,
-        reasonText: inspection.reasonText,
-        txCount: inspection.txCount,
-      });
-      res.status(400).json({ error: PUBLIC_DEPOSIT_NOT_FOUND_AR });
-      return;
-    }
-
-    const finalTxId = normalizeSamTransactionRef(matched.id || matched.transactionRef || transactionRef) || transactionRef;
-    if (findExistingVerifiedDeposit({ referenceCode: transactionRef, samTxId: finalTxId, methodId: effectiveMethodId })) {
-      recordSamVerifyDiagnostic({
-        route: 'POST /api/deposits/verify',
-        provider: creds.provider,
-        identifier: creds.walletId,
-        methodId: effectiveMethodId,
-        transactionRef,
-        expectedAmount: originalLocalAmount,
-        expectedCurrency: depositCurrency,
-        outcome: 'duplicate',
-        reasonCode: 'ALREADY_VERIFIED',
-        reasonText: `الحوالة ${finalTxId} مستخدمة ومقفلة مسبقاً`,
-        txCount: inspection.txCount,
-      });
-      res.status(409).json({ error: 'تم التحقق من هذه الحوالة وإيداع قيمتها مسبقاً' });
-      return;
-    }
-
-    const commission = calculateDepositCommission({
-      grossAmountUsd,
-      feePercent: parseDecimal(methodRow?.fee_percent || 0),
-      discountEnabled: Number(methodRow?.discount_enabled || 0),
-      discountPercent: parseDecimal(methodRow?.discount_percent || 0),
-    });
-    if (commission.netAmountUsd <= 0) {
-      recordSamVerifyDiagnostic({
-        route: 'POST /api/deposits/verify',
-        provider: creds.provider,
-        identifier: creds.walletId,
-        methodId: effectiveMethodId,
-        transactionRef,
-        expectedAmount: originalLocalAmount,
-        expectedCurrency: depositCurrency,
-        outcome: 'failed',
-        reasonCode: 'NET_AMOUNT_NON_POSITIVE',
-        reasonText: 'صافي المبلغ بعد خصم العمولة يساوي صفراً أو أقل',
-        txCount: inspection.txCount,
-      });
-      res.status(400).json({ error: PUBLIC_DEPOSIT_NOT_FOUND_AR });
-      return;
-    }
-
-    const paymentMethodName = String(
-      methodRow?.name_ar || methodRow?.name_en || req.body?.payment_method || 'شحن محفظة تلقائي'
-    )
-      .trim()
-      .slice(0, 120);
-    const customFieldsJson = JSON.stringify(cleanedCustomFields);
-    const totalCreditUsd = commission.totalCreditUsd;
-
-    db.exec('BEGIN IMMEDIATE');
-    if (findExistingVerifiedDeposit({ referenceCode: transactionRef, samTxId: finalTxId, methodId: effectiveMethodId })) {
-      db.exec('ROLLBACK');
-      res.status(409).json({ error: 'تم التحقق من هذه الحوالة وإيداع قيمتها مسبقاً' });
-      return;
-    }
-
-    const depRes = db
-      .prepare(
-        `INSERT INTO deposits (user_id, deposit_method_id, payment_method, amount_usd, fee_percent, fee_amount_usd, gross_amount_usd, deposit_currency, local_amount, exchange_rate_used, sam_tx_id, sam_status, reference_code, note, proof_url, custom_fields_json, discount_applied_usd, status, reviewed_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'paid', ?, ?, '', ?, ?, 'approved', datetime('now'))`
-      )
-      .run(
-        req.user!.id,
-        effectiveMethodId > 0 ? effectiveMethodId : null,
-        paymentMethodName,
-        commission.netAmountUsd,
-        commission.feePercent,
-        commission.feeAmountUsd,
-        commission.grossAmountUsd,
-        depositCurrency,
-        originalLocalAmount,
-        rateUsed,
-        finalTxId,
-        transactionRef,
-        note || 'تحقق تلقائي فوري من الحوالة',
-        customFieldsJson,
-        commission.discountAppliedUsd
-      );
-    const depositId = Number(depRes.lastInsertRowid);
-
-    const txRes = db
-      .prepare(
-        `INSERT INTO wallet_transactions (user_id, type, amount_usd, fee_percent, fee_amount_usd, gross_amount_usd, deposit_currency, local_amount, exchange_rate_used, sam_tx_id, sam_status, payment_method, reference_code, status, note, deposit_id, proof_url, custom_fields_json, discount_applied_usd)
-         VALUES (?, 'deposit', ?, ?, ?, ?, ?, ?, ?, ?, 'paid', ?, ?, 'approved', ?, ?, '', ?, ?)`
-      )
-      .run(
-        req.user!.id,
-        commission.netAmountUsd,
-        commission.feePercent,
-        commission.feeAmountUsd,
-        commission.grossAmountUsd,
-        depositCurrency,
-        originalLocalAmount,
-        rateUsed,
-        finalTxId,
-        paymentMethodName,
-        transactionRef,
-        note || 'تحقق تلقائي فوري من الحوالة',
-        depositId,
-        customFieldsJson,
-        commission.discountAppliedUsd
-      );
-    const txId = Number(txRes.lastInsertRowid);
-    db.prepare('UPDATE deposits SET wallet_tx_id = ? WHERE id = ?').run(txId, depositId);
-
-    creditUserWalletWithDebtSettlement(req.user!.id, totalCreditUsd);
-
-    db.prepare(
-      `INSERT INTO verified_deposit_transactions (
-        transaction_ref, sam_tx_id, deposit_method_id, user_id, deposit_id,
-        original_amount, currency, fee_percent, fee_amount_usd, net_amount_usd, status
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'verified')`
-    ).run(
-      transactionRef,
-      finalTxId,
-      effectiveMethodId,
-      req.user!.id,
-      depositId,
-      originalLocalAmount,
-      depositCurrency,
-      commission.feePercent,
-      commission.feeAmountUsd,
-      commission.netAmountUsd
-    );
-
-    db.prepare('INSERT INTO notifications (user_id, title, message, is_read) VALUES (?, ?, ?, 0)').run(
-      req.user!.id,
-      'تمت إضافة الرصيد بنجاح ✅',
-      `تم تأكيد الحوالة (${transactionRef}) عبر ${paymentMethodName} وإضافة $${formatUsdAmountText(totalCreditUsd)} إلى رصيدك بنجاح${commission.feePercent > 0 ? ` (بعد خصم عمولة ${commission.feePercent}%)` : ''}.`
-    );
-    db.exec('COMMIT');
-
-    recordSamVerifyDiagnostic({
-      route: 'POST /api/deposits/verify',
-      provider: creds.provider,
-      identifier: creds.walletId,
-      methodId: effectiveMethodId,
-      transactionRef,
-      expectedAmount: originalLocalAmount,
-      expectedCurrency: depositCurrency,
-      outcome: 'matched',
-      reasonCode: 'MATCHED',
-      reasonText: inspection.reasonText,
-      txCount: inspection.txCount,
-      netAmountUsd: totalCreditUsd,
-    });
-
-    const tx = db.prepare('SELECT * FROM wallet_transactions WHERE id = ?').get(txId);
-    const deposit = db.prepare('SELECT * FROM deposits WHERE id = ?').get(depositId);
-    const updatedUser = db.prepare('SELECT * FROM users WHERE id = ?').get(req.user!.id) as unknown as AuthUser;
-    res.status(201).json({
-      ok: true,
-      verified: true,
-      message: PUBLIC_DEPOSIT_VERIFIED_AR,
-      deposit,
-      transaction: tx,
-      user: sanitizeUser(updatedUser),
-    });
-  } catch (err) {
-    try {
-      db.exec('ROLLBACK');
-    } catch {
-      // ignore
-    }
-    if (isSqliteConstraintError(err)) {
-      recordSamVerifyDiagnostic({
-        route: 'POST /api/deposits/verify',
-        provider: creds.provider,
-        identifier: creds.walletId,
-        methodId: effectiveMethodId,
-        transactionRef,
-        expectedAmount: originalLocalAmount,
-        expectedCurrency: depositCurrency,
-        outcome: 'duplicate',
-        reasonCode: 'UNIQUE_CONSTRAINT',
-        reasonText: 'محاولة إعادة استخدام حوالة مقفلة مسبقاً (SQLite unique constraint)',
-      });
-      res.status(409).json({ error: 'تم التحقق من هذه الحوالة وإيداع قيمتها مسبقاً' });
-      return;
-    }
-    const diag = toSamDiagnosticError(err);
-    recordSamVerifyDiagnostic({
-      route: 'POST /api/deposits/verify',
-      provider: creds.provider,
-      identifier: creds.walletId,
-      methodId: effectiveMethodId,
-      transactionRef,
-      expectedAmount: originalLocalAmount,
-      expectedCurrency: depositCurrency,
-      outcome: 'error',
-      reasonCode: diag.code,
-      reasonText: diag.upstream_message ? `${diag.message} (${diag.upstream_message})` : diag.message,
-      samStatus: diag.status,
-      samCode: diag.code,
-    });
-    res.status(400).json({ error: PUBLIC_DEPOSIT_NOT_FOUND_AR });
-  }
+  res.status(201).json({
+    ok: true,
+    verified: true,
+    is_test: result.isTest,
+    message: result.message,
+    deposit: result.deposit,
+    transaction: result.transaction,
+    user: result.user,
+  });
 });
 
 app.post('/api/deposits/:id/check-invoice', requireAuth, async (req: AuthedRequest, res: Response) => {
@@ -3774,6 +3360,8 @@ const handleClientNewOrder = async (req: AuthedRequest, res: Response): Promise<
 
     if (!autoCompleted && product.provider_id) {
       await dispatchOrderToExternalProvider(insertedId);
+    } else if (autoCompleted) {
+      void notifyCustomerOrderTelegram(insertedId).catch(() => null);
     }
 
     const latest = db.prepare('SELECT * FROM orders WHERE id = ?').get(insertedId) as {
@@ -3915,7 +3503,11 @@ app.get('/api/admin/overview', requireAdmin, (_req, res) => {
     }
   ).c;
   const pendingRecharges = (
-    db.prepare("SELECT COUNT(*) as c FROM wallet_transactions WHERE type = 'deposit' AND status = 'pending'").get() as {
+    db
+      .prepare(
+        "SELECT COUNT(*) as c FROM wallet_transactions WHERE type = 'deposit' AND status = 'pending' AND COALESCE(is_test, 0) = 0"
+      )
+      .get() as {
       c: number;
     }
   ).c;
@@ -4083,6 +3675,10 @@ app.patch('/api/admin/orders/:id', requireAdmin, (req: Request, res: Response) =
       orderId
     );
     db.exec('COMMIT');
+
+    if (newStatus === 'completed' || newStatus === 'rejected') {
+      void notifyCustomerOrderTelegram(orderId).catch(() => null);
+    }
 
     const updated = db.prepare('SELECT * FROM orders WHERE id = ?').get(orderId);
     res.json({ order: updated });
@@ -5251,6 +4847,8 @@ app.patch('/api/admin/settings', requireAdmin, (req: Request, res: Response) => 
     }
   }
   const updatedSettings = getSettingsMap();
+  delete updatedSettings[SMART_ALERTS_SETTINGS_KEY];
+  delete updatedSettings[AUTO_DEPOSIT_SANDBOX_SETTINGS_KEY];
   updatedSettings.google_client_id = String(
     updatedSettings.google_client_id ||
       process.env.GOOGLE_CLIENT_ID ||
@@ -5259,6 +4857,208 @@ app.patch('/api/admin/settings', requireAdmin, (req: Request, res: Response) => 
   ).trim();
   res.json({ settings: updatedSettings });
 });
+
+// ==================== SMART TELEGRAM ALERTS (ADMIN MANAGEMENT) ====================
+app.get('/api/admin/smart-alerts', requireAdminPermission('settings'), (_req: Request, res: Response) => {
+  const cfg = getSmartAlertsConfig();
+  res.json({
+    config: toPublicAdminSmartAlertsDto(cfg),
+    summary: getSmartAlertsSummaryStats(),
+    logs: listSmartAlertLogs(80),
+  });
+});
+
+const handleSaveSmartAlertsConfig = async (req: Request, res: Response) => {
+  try {
+    const saved = await saveSmartAlertsConfig((req.body || {}) as Record<string, unknown>);
+    res.json({
+      ok: true,
+      config: saved.dto,
+      bot_verified: saved.bot_verified,
+      bot_verify_error: saved.bot_verify_error || undefined,
+      summary: getSmartAlertsSummaryStats(),
+    });
+  } catch (err) {
+    res.status(400).json({ error: (err as Error)?.message || 'تعذر حفظ إعدادات التنبيهات الذكية' });
+  }
+};
+
+app.put('/api/admin/smart-alerts', requireAdminPermission('settings'), handleSaveSmartAlertsConfig);
+app.patch('/api/admin/smart-alerts', requireAdminPermission('settings'), handleSaveSmartAlertsConfig);
+
+app.post('/api/admin/smart-alerts/test', requireAdminPermission('settings'), async (req: Request, res: Response) => {
+  const overrideChat = typeof req.body?.admin_chat_id === 'string' ? req.body.admin_chat_id.trim() : undefined;
+  const result = await sendSmartAlertTest(overrideChat);
+  if (!result.ok) {
+    res.status(400).json({ error: result.error || 'فشل إرسال رسالة الاختبار', logs: listSmartAlertLogs(40) });
+    return;
+  }
+  res.json({
+    ok: true,
+    delivered_to: result.delivered_to,
+    summary: getSmartAlertsSummaryStats(),
+    logs: listSmartAlertLogs(80),
+  });
+});
+
+app.post('/api/admin/smart-alerts/scan', requireAdminPermission('settings'), async (_req: Request, res: Response) => {
+  try {
+    const scan = await runSmartAlertsPeriodicCheck({ force: true });
+    res.json({
+      ok: true,
+      scan,
+      summary: getSmartAlertsSummaryStats(),
+      logs: listSmartAlertLogs(80),
+    });
+  } catch (err) {
+    res.status(500).json({ error: (err as Error)?.message || 'تعذر تنفيذ الفحص الفوري' });
+  }
+});
+
+app.delete('/api/admin/smart-alerts/logs', requireAdminPermission('settings'), (_req: Request, res: Response) => {
+  db.prepare('DELETE FROM smart_alert_logs').run();
+  res.json({ ok: true, summary: getSmartAlertsSummaryStats(), logs: [] });
+});
+
+// ==================== AUTO-DEPOSIT SANDBOX & TEST SUITE (ADMIN) ====================
+function buildAdminSandboxBundle() {
+  const methodsRaw = db
+    .prepare('SELECT * FROM payment_methods ORDER BY sort_order ASC, id ASC')
+    .all() as Array<Record<string, unknown>>;
+  const usersList = db
+    .prepare(
+      'SELECT id, username, full_name, email, role, balance_usd, COALESCE(sandbox_balance_usd, 0) as sandbox_balance_usd FROM users WHERE is_active = 1 ORDER BY id ASC LIMIT 100'
+    )
+    .all();
+  const recentTestDeposits = db
+    .prepare(
+      `SELECT d.*, u.username, u.full_name
+       FROM deposits d
+       JOIN users u ON u.id = d.user_id
+       WHERE COALESCE(d.is_test, 0) = 1
+       ORDER BY d.id DESC LIMIT 30`
+    )
+    .all();
+
+  return {
+    config: getAutoDepositSandboxConfig(),
+    stats: getAutoDepositSandboxStats(),
+    test_runs: listAutoDepositTestRuns(12),
+    payment_methods: methodsRaw.map((m) => sanitizeDepositMethodForAdmin(m)),
+    users: usersList,
+    recent_test_deposits: recentTestDeposits,
+  };
+}
+
+app.get('/api/admin/auto-deposit-sandbox', requireAdminPermission('finance'), (_req: Request, res: Response) => {
+  res.json(buildAdminSandboxBundle());
+});
+
+app.patch('/api/admin/auto-deposit-sandbox/config', requireAdminPermission('finance'), (req: Request, res: Response) => {
+  try {
+    const enabled = Boolean(req.body?.enabled);
+    const config = saveAutoDepositSandboxConfig(enabled);
+    res.json({ ok: true, config, stats: getAutoDepositSandboxStats() });
+  } catch (err) {
+    res.status(403).json({ error: (err as Error)?.message || 'تعذر تحديث وضع المحاكاة' });
+  }
+});
+
+app.post(
+  '/api/admin/auto-deposit-sandbox/run-suite',
+  requireAdminPermission('finance'),
+  async (req: AuthedRequest, res: Response) => {
+    try {
+      const targetUserId = Number(req.body?.target_user_id || req.user!.id);
+      const methodId = req.body?.method_id !== undefined ? Number(req.body.method_id) : undefined;
+      const providerPreset = typeof req.body?.provider_preset === 'string' ? req.body.provider_preset : undefined;
+
+      const report = await runAutoDepositTestSuite({
+        triggeredByUserId: req.user!.id,
+        targetUserId,
+        methodId,
+        providerPreset,
+      });
+
+      res.json({
+        ok: true,
+        report,
+        ...buildAdminSandboxBundle(),
+      });
+    } catch (err) {
+      res.status(400).json({ error: (err as Error)?.message || 'تعذر تشغيل حزمة اختبارات الإيداع التلقائي' });
+    }
+  }
+);
+
+app.post(
+  '/api/admin/auto-deposit-sandbox/simulate',
+  requireAdminPermission('finance'),
+  async (req: AuthedRequest, res: Response) => {
+    try {
+      const sandboxCfg = getAutoDepositSandboxConfig();
+      if (!sandboxCfg.enabled) {
+        res.status(400).json({
+          error: 'يرجى تفعيل وضع المحاكاة والاختبار الآمن (DRY-RUN / Sandbox) أولاً قبل تنفيذ المحاكاة الفردية',
+        });
+        return;
+      }
+
+      const targetUserId = Number(req.body?.target_user_id || req.user!.id);
+      const methodId = req.body?.method_id !== undefined ? Number(req.body.method_id) : undefined;
+      const providerPreset = typeof req.body?.provider_preset === 'string' ? req.body.provider_preset : undefined;
+      const referenceCode = String(req.body?.reference_code || '').trim();
+      const localAmount = req.body?.local_amount !== undefined ? parseDecimal(req.body.local_amount) : undefined;
+      const usdAmount = req.body?.amount_usd !== undefined ? parseDecimal(req.body.amount_usd) : undefined;
+      const sender = typeof req.body?.sender === 'string' ? req.body.sender.trim() : undefined;
+      const customFields =
+        req.body?.custom_fields && typeof req.body.custom_fields === 'object'
+          ? (req.body.custom_fields as Record<string, unknown>)
+          : undefined;
+      const rawOutcome = String(req.body?.outcome_mode || 'match').trim().toLowerCase();
+      const outcomeMode = (
+        ['match', 'missing_ref', 'amount_mismatch', 'currency_mismatch', 'outgoing_dir', 'duplicate_only'].includes(
+          rawOutcome
+        )
+          ? rawOutcome
+          : 'match'
+      ) as 'match' | 'missing_ref' | 'amount_mismatch' | 'currency_mismatch' | 'outgoing_dir' | 'duplicate_only';
+
+      const result = await simulateSingleAutoDeposit({
+        userId: targetUserId,
+        methodId,
+        providerPreset,
+        referenceCode,
+        localAmount,
+        usdAmount,
+        sender,
+        customFields,
+        outcomeMode,
+      });
+
+      res.status(result.ok ? 201 : result.status).json({
+        ...result,
+        ...buildAdminSandboxBundle(),
+      });
+    } catch (err) {
+      res.status(400).json({ error: (err as Error)?.message || 'تعذر تنفيذ محاكاة الإيداع' });
+    }
+  }
+);
+
+app.delete(
+  '/api/admin/auto-deposit-sandbox/cleanup',
+  requireAdminPermission('finance'),
+  (req: Request, res: Response) => {
+    const clearRuns = String(req.query?.clear_reports || req.body?.clear_reports || '') === '1' || req.body?.clear_reports === true;
+    const cleanup = cleanupAutoDepositSandboxData({ clearRuns });
+    res.json({
+      ok: true,
+      cleanup,
+      ...buildAdminSandboxBundle(),
+    });
+  }
+);
 
 async function startServer() {
   const port = Number(process.env.PORT || 3000);
@@ -5315,6 +5115,7 @@ async function startServer() {
     syncingOpenOrders = true;
     syncOpenProviderOrders({ limit: 12 })
       .catch(() => null)
+      .then(() => runSmartAlertsPeriodicCheck().catch(() => null))
       .finally(() => {
         syncingOpenOrders = false;
       });

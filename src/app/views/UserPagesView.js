@@ -3043,8 +3043,216 @@ export function renderRechargeMethodView() {
 // ==================== NOTIFICATIONS VIEW («الإشعارات») ====================
 
 export function renderNotificationsView() {
-  const { lang, userNotifications } = state;
+  const { lang, userNotifications, user, settings, userTelegramInfo } = state;
   const isAr = lang === 'ar';
+  const tgFeatureEnabled = Boolean(
+    userTelegramInfo ? userTelegramInfo.enabled : settings?.customer_telegram_notify_enabled
+  );
+  const botUsername = String(
+    userTelegramInfo?.bot_username || settings?.telegram_bot_username || ''
+  ).trim();
+  const linkToken = String(userTelegramInfo?.link_token || '').trim();
+  const currentChatId = String(
+    user?.telegram_chat_id || userTelegramInfo?.telegram_chat_id || ''
+  ).trim();
+  const currentTgUser = String(
+    user?.telegram_username || userTelegramInfo?.telegram_username || ''
+  ).trim();
+  const notifyEnabled =
+    user?.telegram_notify_enabled !== undefined
+      ? Boolean(user.telegram_notify_enabled)
+      : userTelegramInfo?.telegram_notify_enabled !== false;
+
+  let telegramCard = null;
+  if (tgFeatureEnabled && user) {
+    const chatIdIn = el('input', {
+      type: 'text',
+      dir: 'ltr',
+      value: currentChatId,
+      placeholder: isAr ? 'مثال: 123456789' : 'e.g. 123456789',
+      className:
+        'flex-1 min-w-[160px] rounded-xl border border-sky-200 dark:border-slate-700 bg-white dark:bg-[#0B0F17] px-3 py-2 text-xs font-mono-num text-slate-900 dark:text-white',
+    });
+    const notifyCb = el('input', {
+      type: 'checkbox',
+      checked: notifyEnabled,
+      className: 'w-4 h-4 accent-[#0284C7] cursor-pointer',
+    });
+
+    const deepLinkUrl =
+      botUsername && linkToken
+        ? `https://t.me/${encodeURIComponent(botUsername)}?start=link_${encodeURIComponent(linkToken)}`
+        : '';
+
+    telegramCard = el(
+      'div',
+      {
+        className:
+          'rounded-2xl border border-sky-200 dark:border-slate-800 bg-white dark:bg-[#111827] p-5 space-y-3.5 shadow-sm',
+      },
+      el(
+        'div',
+        { className: 'flex flex-wrap items-center justify-between gap-2' },
+        el(
+          'div',
+          { className: 'flex items-center gap-2.5' },
+          el(
+            'span',
+            {
+              className:
+                'inline-flex items-center justify-center w-8 h-8 rounded-xl bg-sky-50 dark:bg-sky-950/50 text-[#0284C7] dark:text-[#38BDF8] border border-sky-200 dark:border-sky-800',
+            },
+            svgIcon('send', 'w-4 h-4')
+          ),
+          el(
+            'div',
+            {},
+            el('h2', {
+              className: 'text-sm font-bold text-slate-900 dark:text-white',
+              text: isAr ? 'إشعارات الطلبات الفورية عبر تيليجرام' : 'Instant Telegram Order Notifications',
+            }),
+            el('p', {
+              className: 'text-[11px] text-slate-500 dark:text-slate-400',
+              text: isAr
+                ? 'استلم نتيجة طلبك والكود فور التنفيذ أو الإرجاع مباشرة على تيليجرام.'
+                : 'Receive order results, codes, and refund notices directly on Telegram.',
+            })
+          )
+        ),
+        el('span', {
+          className: `px-2.5 py-0.5 rounded-lg text-[11px] font-bold ${
+            currentChatId
+              ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
+              : 'bg-slate-200/80 dark:bg-slate-800 text-slate-600 dark:text-slate-300'
+          }`,
+          text: currentChatId
+            ? currentTgUser
+              ? `${isAr ? 'مرتبط:' : 'Linked:'} @${currentTgUser}`
+              : isAr
+                ? 'مرتبط ✓'
+                : 'Linked ✓'
+            : isAr
+              ? 'غير مرتبط'
+              : 'Not Linked',
+        })
+      ),
+
+      deepLinkUrl
+        ? el(
+            'div',
+            {
+              className:
+                'flex flex-wrap items-center gap-2 rounded-xl border border-sky-100 dark:border-slate-800 bg-sky-50/70 dark:bg-[#0B0F17] p-3',
+            },
+            el('a', {
+              href: deepLinkUrl,
+              target: '_blank',
+              rel: 'noopener noreferrer',
+              className:
+                'inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-gradient-to-r from-[#0284C7] to-[#0EA5E9] hover:opacity-95 text-white text-xs font-semibold cursor-pointer',
+              text: isAr ? `1. فتح بوت @${botUsername} والضغط Start ✈️` : `1. Open @${botUsername} & Press Start ✈️`,
+            }),
+            el('button', {
+              type: 'button',
+              className:
+                'inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl border border-sky-200 dark:border-slate-700 bg-white dark:bg-[#111827] hover:bg-sky-50 text-xs font-semibold text-[#0284C7] dark:text-[#38BDF8] cursor-pointer',
+              text: isAr ? '2. التحقق من الربط تلقائياً' : '2. Verify Telegram Link',
+              onClick: async () => {
+                try {
+                  const res = await apiFetch('/api/user/telegram/sync', { method: 'POST' });
+                  const tgFresh = await apiFetch('/api/user/telegram', { silent: true }).catch(() => null);
+                  setState({
+                    ...(res.user ? { user: res.user } : {}),
+                    ...(tgFresh ? { userTelegramInfo: tgFresh } : {}),
+                  });
+                  showToast(
+                    isAr ? 'تم ربط حساب تيليجرام بنجاح ✅' : 'Telegram account linked successfully ✅',
+                    'success'
+                  );
+                } catch (err) {
+                  showToast(err.message, 'error');
+                }
+              },
+            })
+          )
+        : null,
+
+      el(
+        'div',
+        { className: 'flex flex-wrap items-center gap-2' },
+        chatIdIn,
+        el('button', {
+          type: 'button',
+          className:
+            'px-4 py-2 rounded-xl bg-[#0284C7] hover:bg-[#0EA5E9] text-white text-xs font-semibold cursor-pointer',
+          text: isAr ? 'حفظ' : 'Save',
+          onClick: async () => {
+            try {
+              const res = await apiFetch('/api/user/telegram', {
+                method: 'PATCH',
+                body: {
+                  telegram_chat_id: chatIdIn.value.trim(),
+                  telegram_notify_enabled: notifyCb.checked,
+                },
+              });
+              setState({ ...(res.user ? { user: res.user } : {}) });
+              showToast(isAr ? 'تم حفظ إعدادات تيليجرام' : 'Telegram settings saved', 'success');
+            } catch (err) {
+              showToast(err.message, 'error');
+            }
+          },
+        }),
+        currentChatId
+          ? el('button', {
+              type: 'button',
+              className:
+                'px-3 py-2 rounded-xl border border-sky-200 dark:border-slate-700 bg-sky-50 dark:bg-[#0B0F17] text-xs font-semibold text-slate-700 dark:text-slate-200 hover:bg-sky-100 cursor-pointer',
+              text: isAr ? 'اختبار' : 'Test',
+              onClick: async () => {
+                try {
+                  await apiFetch('/api/user/telegram/test', { method: 'POST' });
+                  showToast(isAr ? 'تم إرسال رسالة تجريبية إلى تيليجرام' : 'Test message sent', 'success');
+                } catch (err) {
+                  showToast(err.message, 'error');
+                }
+              },
+            })
+          : null,
+        currentChatId
+          ? el('button', {
+              type: 'button',
+              className:
+                'px-3 py-2 rounded-xl border border-rose-200 dark:border-rose-900/60 bg-rose-50 dark:bg-rose-950/30 text-xs font-semibold text-rose-600 dark:text-rose-400 cursor-pointer',
+              text: isAr ? 'إلغاء الربط' : 'Unlink',
+              onClick: async () => {
+                try {
+                  const res = await apiFetch('/api/user/telegram', {
+                    method: 'PATCH',
+                    body: { telegram_chat_id: '' },
+                  });
+                  const tgFresh = await apiFetch('/api/user/telegram', { silent: true }).catch(() => null);
+                  setState({
+                    ...(res.user ? { user: res.user } : {}),
+                    ...(tgFresh ? { userTelegramInfo: tgFresh } : {}),
+                  });
+                  showToast(isAr ? 'تم إلغاء ربط تيليجرام' : 'Telegram unlinked', 'success');
+                } catch (err) {
+                  showToast(err.message, 'error');
+                }
+              },
+            })
+          : null
+      ),
+      el(
+        'label',
+        { className: 'inline-flex items-center gap-2 text-xs text-slate-700 dark:text-slate-300 cursor-pointer' },
+        notifyCb,
+        el('span', {
+          text: isAr ? 'استلام إشعارات حالة الطلبات عبر تيليجرام' : 'Receive order status alerts on Telegram',
+        })
+      )
+    );
+  }
 
   return el(
     'div',
@@ -3064,6 +3272,7 @@ export function renderNotificationsView() {
         onClick: () => navigate('store'),
       })
     ),
+    telegramCard,
     userNotifications.length === 0
       ? el('p', {
           className:

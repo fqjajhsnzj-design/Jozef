@@ -54,6 +54,11 @@ import {
   toSamDiagnosticError,
   transferSamWallet,
 } from './samApi.ts';
+import {
+  classifyProviderErrorIssueKind,
+  notifyLowProviderBalance,
+  notifyProviderIssueAlert,
+} from './smartAlerts.ts';
 
 interface AuthedRequest extends Request {
   user?: AuthUser;
@@ -137,7 +142,8 @@ export function createPrompt4Router(
     const notifications = db
       .prepare(
         `SELECT * FROM notifications
-         WHERE user_id IS NULL OR user_id = ?
+         WHERE (user_id IS NULL OR user_id = ?)
+           AND COALESCE(is_test, 0) = 0
          ORDER BY id DESC LIMIT 50`
       )
       .all(req.user!.id);
@@ -1429,6 +1435,7 @@ export function createPrompt4Router(
         `SELECT n.*, u.username as target_username
          FROM notifications n
          LEFT JOIN users u ON u.id = n.user_id
+         WHERE COALESCE(n.is_test, 0) = 0
          ORDER BY n.id DESC LIMIT 100`
       )
       .all();
@@ -1576,6 +1583,14 @@ export function createPrompt4Router(
         profile = result.profile as unknown as Record<string, unknown>;
         connected = true;
         autoDetected = result.detected;
+        if (result.profile && typeof result.profile.balance === 'number') {
+          void notifyLowProviderBalance({
+            providerId: created.id,
+            providerName: created.name,
+            balance: result.profile.balance,
+            currency: result.profile.currency,
+          }).catch(() => null);
+        }
       } catch (err) {
         connectError = (err as Error).message || 'تعذر الاتصال التلقائي بالمزوّد';
         const failedProfile = {
@@ -1596,6 +1611,12 @@ export function createPrompt4Router(
         );
         created = db.prepare('SELECT * FROM providers WHERE id = ?').get(createdId) as typeof created;
         profile = failedProfile;
+        void notifyProviderIssueAlert({
+          providerId: created.id,
+          providerName: created.name,
+          issueKind: classifyProviderErrorIssueKind('', connectError),
+          reason: connectError,
+        }).catch(() => null);
       }
     }
 
@@ -1694,6 +1715,14 @@ export function createPrompt4Router(
         profile = result.profile as unknown as Record<string, unknown>;
         connected = true;
         autoDetected = result.detected;
+        if (result.profile && typeof result.profile.balance === 'number') {
+          void notifyLowProviderBalance({
+            providerId: updated.id,
+            providerName: updated.name,
+            balance: result.profile.balance,
+            currency: result.profile.currency,
+          }).catch(() => null);
+        }
       } catch (err) {
         connectError = (err as Error).message || 'تعذر الاتصال التلقائي بالمزوّد';
         const failedProfile = {
@@ -1714,6 +1743,12 @@ export function createPrompt4Router(
         );
         updated = db.prepare('SELECT * FROM providers WHERE id = ?').get(id) as typeof updated;
         profile = failedProfile;
+        void notifyProviderIssueAlert({
+          providerId: updated.id,
+          providerName: updated.name,
+          issueKind: classifyProviderErrorIssueKind('', connectError),
+          reason: connectError,
+        }).catch(() => null);
       }
     }
 
@@ -1806,6 +1841,14 @@ export function createPrompt4Router(
         );
       }
       const updated = db.prepare('SELECT * FROM providers WHERE id = ?').get(prov.id);
+      if (result.profile && typeof result.profile.balance === 'number') {
+        void notifyLowProviderBalance({
+          providerId: prov.id,
+          providerName: prov.name,
+          balance: result.profile.balance,
+          currency: result.profile.currency,
+        }).catch(() => null);
+      }
       res.json({
         ok: true,
         profile: result.profile,
@@ -1831,6 +1874,12 @@ export function createPrompt4Router(
         nowTs,
         prov.id
       );
+      void notifyProviderIssueAlert({
+        providerId: prov.id,
+        providerName: prov.name,
+        issueKind: isProviderRateLimitError(err) ? 'rate_limit' : classifyProviderErrorIssueKind('', errMsg),
+        reason: errMsg,
+      }).catch(() => null);
       const updated = db.prepare('SELECT * FROM providers WHERE id = ?').get(prov.id);
       res.status(502).json({ error: errMsg, profile: failedProfile, provider: updated });
     }
@@ -1859,6 +1908,13 @@ export function createPrompt4Router(
       });
     } catch (err) {
       if (isProviderRateLimitError(err)) {
+        void notifyProviderIssueAlert({
+          providerId: prov.id,
+          providerName: prov.name,
+          issueKind: 'rate_limit',
+          reason: err.message,
+          errorCode: '429',
+        }).catch(() => null);
         res.status(429).json({
           error: err.message,
           rate_limited: true,

@@ -69,6 +69,7 @@ export interface AuthUser {
   pin_enabled: number;
   pin_hash: string;
   balance_usd: number;
+  sandbox_balance_usd?: number;
   debit_balance_usd: number;
   debit_enabled: number;
   debit_limit_usd: number;
@@ -77,6 +78,10 @@ export interface AuthUser {
   referral_code: string;
   referred_by_id: number | null;
   preferred_currency: string;
+  telegram_chat_id: string;
+  telegram_username: string;
+  telegram_link_token: string;
+  telegram_notify_enabled: number;
   api_enabled: number;
   api_token: string | null;
   is_active: number;
@@ -521,6 +526,7 @@ export function sanitizeUser(row: AuthUser) {
     totp_enabled: Boolean(row.totp_enabled),
     pin_enabled: Boolean(row.pin_enabled),
     balance_usd: Number(row.balance_usd || 0),
+    sandbox_balance_usd: Number(row.sandbox_balance_usd || 0),
     debit_balance_usd: Number(row.debit_balance_usd || 0),
     debit_enabled: Boolean(row.debit_enabled),
     debit_limit_usd: Number(row.debit_limit_usd || 0),
@@ -529,6 +535,10 @@ export function sanitizeUser(row: AuthUser) {
     discount_percent: normalizeUserDiscountPercent(row.discount_percent),
     referral_code: row.referral_code || `EX${row.id}REF`,
     preferred_currency: row.preferred_currency || 'USD',
+    telegram_chat_id: row.telegram_chat_id || '',
+    telegram_username: row.telegram_username || '',
+    telegram_notify_enabled:
+      row.telegram_notify_enabled === undefined ? true : Boolean(row.telegram_notify_enabled),
     api_enabled: Boolean(row.api_enabled),
     api_token: row.api_enabled ? row.api_token : null,
     is_active: Boolean(row.is_active),
@@ -994,6 +1004,24 @@ function getOrderMessageDefaults(): { default_accept_reply: string; default_reje
   };
 }
 
+export interface SmartAlertHooks {
+  onOrderFinalized?: (orderId: number) => void;
+  onProviderIssue?: (params: {
+    providerId: number;
+    providerName: string;
+    reason: string;
+    errorCode?: string;
+    orderCode?: string;
+    orderId?: number;
+  }) => void;
+}
+
+let smartAlertHooks: SmartAlertHooks = {};
+
+export function registerSmartAlertHooks(hooks: SmartAlertHooks): void {
+  smartAlertHooks = hooks || {};
+}
+
 function refundOrderAtomically(
   orderId: number,
   providerStatus: string,
@@ -1077,6 +1105,11 @@ function refundOrderAtomically(
       ).run(curOrd.user_id, Number(curOrd.total_price_usd), curOrd.order_code, cleanNote.slice(0, 500));
     }
     db.exec('COMMIT');
+    try {
+      smartAlertHooks.onOrderFinalized?.(curOrd.id);
+    } catch {
+      // non-fatal alert hook
+    }
   } catch {
     try {
       db.exec('ROLLBACK');
@@ -1238,6 +1271,20 @@ export async function dispatchOrderToExternalProvider(orderId: number): Promise<
         errCode,
         ''
       );
+      if (['100', '111', '120', '121', '122', '123', '130', '401', '402', '403', '429', '500', '502', '503'].includes(errCode) || res.status >= 500) {
+        try {
+          smartAlertHooks.onProviderIssue?.({
+            providerId: prov.id,
+            providerName: prov.name,
+            reason: fullReason,
+            errorCode: errCode || String(res.status || ''),
+            orderCode: ord.order_code,
+            orderId: ord.id,
+          });
+        } catch {
+          // non-fatal
+        }
+      }
       return;
     }
 
@@ -1302,6 +1349,13 @@ export async function dispatchOrderToExternalProvider(orderId: number): Promise<
       nextStatus,
       ord.id
     );
+    if (nextStatus === 'completed') {
+      try {
+        smartAlertHooks.onOrderFinalized?.(ord.id);
+      } catch {
+        // non-fatal
+      }
+    }
   } catch (err) {
     const elapsedSec = Math.max(1, Math.round((Date.now() - startedAt) / 1000));
     const errText = ((err as Error)?.message || 'تعذر الاتصال بالمزود').slice(0, 500);
@@ -1316,6 +1370,17 @@ export async function dispatchOrderToExternalProvider(orderId: number): Promise<
            provider_last_checked_at = datetime('now')
        WHERE id = ? AND status = 'pending'`
     ).run(errText, elapsedSec, `تمت محاولة الإرسال التلقائي إلى المزود (${prov.name})`, ord.id);
+    try {
+      smartAlertHooks.onProviderIssue?.({
+        providerId: prov.id,
+        providerName: prov.name,
+        reason: errText,
+        orderCode: ord.order_code,
+        orderId: ord.id,
+      });
+    } catch {
+      // non-fatal
+    }
   }
 }
 
@@ -1508,6 +1573,11 @@ export function applyExternalProviderOrderPayload(
       elapsedSec,
       ord.id
     );
+    try {
+      smartAlertHooks.onOrderFinalized?.(ord.id);
+    } catch {
+      // non-fatal
+    }
     return {
       ok: true,
       changed: true,
@@ -1662,6 +1732,18 @@ export async function syncExternalProviderOrderStatusDetailed(
          provider_last_checked_at = datetime('now')
      WHERE id = ?`
   ).run(lastErr.slice(0, 500), ord.id);
+  if (lastErr && /timeout|مهلة|اتصال|HTTP 5\d\d|HTTP 401|HTTP 403|HTTP 429/i.test(lastErr)) {
+    try {
+      smartAlertHooks.onProviderIssue?.({
+        providerId: prov.id,
+        providerName: prov.name,
+        reason: lastErr,
+        orderId: ord.id,
+      });
+    } catch {
+      // non-fatal
+    }
+  }
   return { ok: false, changed: false, status: ord.status, normalizedStatus: '', error: lastErr || undefined };
 }
 

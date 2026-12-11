@@ -1029,9 +1029,67 @@ export function renderPaymentMethodsTab() {
     samDiagnosticBox
   );
 
+  const sandboxEnabled = Boolean(state.adminAutoDepositSandbox?.config?.enabled);
+
   return el(
     'div',
     { className: 'space-y-6' },
+    el(
+      'div',
+      {
+        className: `rounded-2xl border p-4 flex flex-wrap items-center justify-between gap-3 shadow-sm ${
+          sandboxEnabled
+            ? 'border-amber-300 dark:border-amber-700 bg-amber-50/80 dark:bg-amber-950/30'
+            : 'border-sky-200 dark:border-slate-800 bg-white dark:bg-[#111827]'
+        }`,
+      },
+      el(
+        'div',
+        { className: 'flex items-start gap-3 min-w-0 flex-1' },
+        el(
+          'div',
+          {
+            className: `w-9 h-9 rounded-xl flex items-center justify-center shrink-0 ${
+              sandboxEnabled
+                ? 'bg-amber-500/20 text-amber-700 dark:text-amber-300'
+                : 'bg-sky-100 dark:bg-sky-950/50 text-[#0284C7] dark:text-[#38BDF8]'
+            }`,
+          },
+          svgIcon('shield', 'w-5 h-5')
+        ),
+        el(
+          'div',
+          { className: 'space-y-0.5 min-w-0' },
+          el('p', {
+            className: 'text-xs font-bold text-slate-900 dark:text-white',
+            text: sandboxEnabled
+              ? isAr
+                ? 'تنبيه: وضع محاكاة واختبار الإيداع التلقائي (DRY-RUN) مفعّل حالياً'
+                : 'Warning: Auto-Deposit DRY-RUN Sandbox Mode is currently ACTIVE'
+              : isAr
+                ? 'أداة اختبار ومحاكاة الإيداع التلقائي (سيريتل كاش / شام كاش)'
+                : 'Auto-Deposit Simulation & Testing Suite (Syriatel / Sham Cash)',
+          }),
+          el('p', {
+            className: 'text-[11px] text-slate-600 dark:text-slate-300',
+            text: isAr
+              ? 'اختبر مسار التحقق الفعلي، منع التكرار، وحساب العمولة بضغطة زر دون إرسال أموال حقيقية أو تعديل الأرصدة الحقيقية.'
+              : 'Test the real verification flow, idempotency, and commission calculations with zero real transfers.',
+          })
+        )
+      ),
+      el(
+        'button',
+        {
+          type: 'button',
+          className:
+            'px-4 py-2 rounded-xl bg-[#0284C7] hover:bg-[#0EA5E9] text-white text-xs font-bold cursor-pointer whitespace-nowrap transition-colors shadow-xs',
+          text: isAr ? 'فتح أداة الاختبار والمحاكاة' : 'Open Sandbox & Test Suite',
+          onClick: () => setState({ adminTab: 'auto-deposit-test' }),
+        }
+      )
+    ),
+
     // Add / Edit Form
     el(
       'form',
@@ -1805,9 +1863,18 @@ export function renderRechargesExtendedTab() {
           'div',
           {},
           el('h3', {
-            className: 'text-sm font-bold text-slate-900 dark:text-white',
-            text: `${isAr ? 'مراجعة طلب الإيداع' : 'Deposit Request'} #${tx.id} — ${tx.full_name || ''} (@${tx.username})`,
-          }),
+            className: 'text-sm font-bold text-slate-900 dark:text-white flex flex-wrap items-center gap-2',
+          },
+            el('span', {
+              text: `${isAr ? 'مراجعة طلب الإيداع' : 'Deposit Request'} #${tx.id} — ${tx.full_name || ''} (@${tx.username})`,
+            }),
+            Number(tx.is_test || 0) === 1
+              ? el('span', {
+                  className: 'rounded-lg px-2 py-0.5 text-[10px] font-bold bg-amber-100 dark:bg-amber-950/60 border border-amber-300 dark:border-amber-700 text-amber-800 dark:text-amber-300',
+                  text: isAr ? 'محاكاة · TEST' : 'SANDBOX · TEST',
+                })
+              : null
+          ),
           tx.email
             ? el('p', {
                 dir: 'ltr',
@@ -2136,7 +2203,13 @@ export function renderRechargesExtendedTab() {
               ),
               el(
                 'div',
-                { className: 'flex items-center gap-2 shrink-0' },
+                { className: 'flex items-center gap-2 shrink-0 flex-wrap' },
+                Number(tx.is_test || 0) === 1
+                  ? el('span', {
+                      className: 'rounded-lg px-2 py-1 text-[10px] font-bold bg-amber-100 dark:bg-amber-950/60 border border-amber-300 dark:border-amber-700 text-amber-800 dark:text-amber-300',
+                      text: isAr ? 'محاكاة · TEST' : 'SANDBOX · TEST',
+                    })
+                  : null,
                 el('span', {
                   className: `rounded-lg px-2.5 py-1 text-[11px] font-bold ${
                     tx.status === 'approved'
