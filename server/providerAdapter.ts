@@ -86,6 +86,7 @@ export interface ProviderProtocolConfig {
   max_retries?: number;
   backoff_base_ms?: number;
   webhook_secret?: string;
+  api_base_root?: string;
 }
 
 const FORBIDDEN_AUTH_HEADERS = new Set([
@@ -262,6 +263,8 @@ export function parseProviderProtocolConfig(raw: unknown): ProviderProtocolConfi
   if (obj.webhook_secret !== undefined && String(obj.webhook_secret).trim()) {
     out.webhook_secret = String(obj.webhook_secret).trim().slice(0, 256);
   }
+  const apiBaseRoot = sanitizeOptionalHttpUrl(obj.api_base_root);
+  if (apiBaseRoot) out.api_base_root = apiBaseRoot.replace(/\/+$/, '');
 
   return out;
 }
@@ -277,6 +280,31 @@ export function resolveClientApiBaseRoot(apiUrl: string): string {
   }
   clean = clean.replace(/\/api(?:\/v\d+)?$/i, '');
   return clean;
+}
+
+/**
+ * Resolves the effective base root before appending `/client/api/*` endpoints.
+ * - Uses auto-detected `auth_config.api_base_root` when present.
+ * - For programmer `meqdad`, preserves trailing `/api` (e.g. `https://mhd-game.com/api` -> `https://mhd-game.com/api/client/api/...`).
+ * - Falls back to stripping `/api` or `/client/api/*` for root-hosted Client API stores (`ahminix`, `technorex`).
+ */
+export function resolveClientApiEndpointRoot(prov: ProviderRecordLike): string {
+  const cfg = parseProviderProtocolConfig(prov.auth_config_json);
+  if (cfg.api_base_root) {
+    return cfg.api_base_root.replace(/\/+$/, '');
+  }
+  const ptype = normalizeCanonicalProviderType(prov.provider_type);
+  const clean = String(prov.api_url || '')
+    .trim()
+    .replace(/\/+$/, '')
+    .replace(
+      /\/client\/api(?:\/(?:products|profile|check|content(?:\/[^/?#]*)?|newOrder.*))?$/i,
+      ''
+    );
+  if (ptype === 'meqdad' && /\/api$/i.test(clean)) {
+    return clean;
+  }
+  return resolveClientApiBaseRoot(prov.api_url);
 }
 
 /**
@@ -457,7 +485,7 @@ export function buildCreateOrderRequestSpec(
 ): { url: string; method: 'GET' | 'POST'; headers: Record<string, string>; body?: string; mode: string } {
   const cfg = parseProviderProtocolConfig(prov.auth_config_json);
   const mode = resolveEffectiveProtocolMode(prov, Boolean(input.productCode));
-  const baseRoot = resolveClientApiBaseRoot(prov.api_url);
+  const baseRoot = resolveClientApiEndpointRoot(prov);
 
   if (mode === 'client_api' && input.productCode) {
     const createEndpoint = cfg.order_url
@@ -478,41 +506,73 @@ export function buildCreateOrderRequestSpec(
 
     const paramsPayload: Record<string, unknown> = {};
     paramsPayload[cfg.qty_param || 'qty'] = input.quantity;
-    const pid = String(
-      input.inputs.playerId ??
-        input.inputs.player_id ??
-        input.inputs.playerid ??
-        input.inputs.uid ??
-        input.inputs.link ??
-        ''
-    ).trim();
+
+    const reservedLowerKeys = new Set([
+      'playerid',
+      'player_id',
+      'uid',
+      'link',
+      'anykey',
+      'any_key',
+      'zone_id',
+      'zone',
+      'server',
+      'server_id',
+      'qty',
+      'order_uuid',
+      'token',
+      'api-token',
+    ]);
+    const nonEmptyEntries = Object.entries(input.inputs || {})
+      .map(([k, v]) => [k, String(v ?? '').trim()] as const)
+      .filter(([, v]) => Boolean(v));
+
+    let consumedPlayerKey = '';
+    const primaryMatch = nonEmptyEntries.find(([k]) =>
+      ['playerid', 'player_id', 'uid', 'link'].includes(k.toLowerCase())
+    );
+    let pid = primaryMatch ? primaryMatch[1] : '';
+    if (primaryMatch) consumedPlayerKey = primaryMatch[0];
+    if (!pid) {
+      // Provider catalogs often return localized param labels like "ادخل الايدي الاعب" or "User ID":
+      // map the primary customer input to `playerId` per Client API spec.
+      const firstPrimary = nonEmptyEntries.find(([k]) => !reservedLowerKeys.has(k.toLowerCase()));
+      if (firstPrimary) {
+        consumedPlayerKey = firstPrimary[0];
+        pid = firstPrimary[1];
+      }
+    }
     if (pid) paramsPayload.playerId = pid;
-    const anyKey = String(
-      input.inputs.anyKey ?? input.inputs.zone_id ?? input.inputs.zone ?? input.inputs.server ?? ''
-    ).trim();
+
+    let consumedAnyKey = '';
+    const secondaryMatch = nonEmptyEntries.find(
+      ([k]) =>
+        k !== consumedPlayerKey &&
+        ['anykey', 'any_key', 'zone_id', 'zone', 'server', 'server_id'].includes(k.toLowerCase())
+    );
+    let anyKey = secondaryMatch ? secondaryMatch[1] : '';
+    if (secondaryMatch) consumedAnyKey = secondaryMatch[0];
+    if (!anyKey) {
+      // Map a localized/human-readable secondary parameter (if present) to `anyKey`,
+      // while preserving explicit ASCII snake_case/camelCase extra keys and omitting `anyKey` when unused.
+      const secondField = nonEmptyEntries.find(
+        ([k]) =>
+          k !== consumedPlayerKey &&
+          !reservedLowerKeys.has(k.toLowerCase()) &&
+          !/^[a-z][a-zA-Z0-9_]*$/.test(k)
+      );
+      if (secondField) {
+        consumedAnyKey = secondField[0];
+        anyKey = secondField[1];
+      }
+    }
     if (anyKey) paramsPayload.anyKey = anyKey;
 
-    for (const [k, v] of Object.entries(input.inputs)) {
-      if (
-        [
-          'playerId',
-          'player_id',
-          'playerid',
-          'uid',
-          'anyKey',
-          'zone_id',
-          'zone',
-          'server',
-          'qty',
-          'order_uuid',
-          'token',
-          'api-token',
-        ].includes(k)
-      ) {
+    for (const [k, strVal] of nonEmptyEntries) {
+      if (k === consumedPlayerKey || k === consumedAnyKey || reservedLowerKeys.has(k.toLowerCase())) {
         continue;
       }
-      const strVal = String(v ?? '').trim();
-      if (strVal) paramsPayload[k] = strVal;
+      paramsPayload[k] = strVal;
     }
     paramsPayload.order_uuid = input.orderUuid;
 
@@ -604,7 +664,7 @@ export function buildStatusCheckRequestSpecs(
 ): Array<{ url: string; method: 'GET' | 'POST'; headers: Record<string, string>; body?: string; label: string }> {
   const cfg = parseProviderProtocolConfig(prov.auth_config_json);
   const mode = resolveEffectiveProtocolMode(prov, true);
-  const baseRoot = resolveClientApiBaseRoot(prov.api_url);
+  const baseRoot = resolveClientApiEndpointRoot(prov);
   const extId =
     identifiers.apiOrderId && !identifiers.apiOrderId.startsWith('PRV-') ? identifiers.apiOrderId.trim() : '';
   const uuid = String(identifiers.orderUuid || '').trim();
@@ -1001,16 +1061,34 @@ export function extractFullProviderReply(
   };
 
   const scanContainer = (node: unknown, depth = 0) => {
-    if (!node || depth > 3) return;
-    if (typeof node === 'string') {
-      pushPart(node);
+    if (!node || depth > 4) return;
+    if (typeof node === 'string' || typeof node === 'number') {
+      pushPart(String(node));
+      return;
+    }
+    if (Array.isArray(node)) {
+      for (const el of node) {
+        if (typeof el === 'string' || typeof el === 'number') pushPart(String(el));
+        else if (isPlainRecord(el)) {
+          const formatted = formatCredentialRecord(el);
+          if (formatted) pushPart(formatted);
+          if (el.replay !== undefined || el.reply !== undefined || el.replies !== undefined) {
+            scanContainer(el, depth + 1);
+          } else if (!formatted) {
+            scanContainer(el, depth + 1);
+            if (parts.length === 0) pushPart(JSON.stringify(el));
+          }
+        }
+      }
       return;
     }
     if (!isPlainRecord(node)) return;
 
-    // 1. Direct primary reply fields (preserve verbatim)
+    // 1. Direct primary reply fields (preserve verbatim, including nested `replay_api: [{ replay: [...] }]`)
     for (const key of [
       'replay_api',
+      'replay',
+      'replies',
       'reply',
       'response',
       'delivery_data',
@@ -1021,8 +1099,25 @@ export function extractFullProviderReply(
         pushPart(String(v));
       } else if (Array.isArray(v)) {
         for (const el of v) {
-          if (typeof el === 'string' || typeof el === 'number') pushPart(String(el));
-          else if (isPlainRecord(el)) pushPart(formatCredentialRecord(el) || JSON.stringify(el));
+          if (typeof el === 'string' || typeof el === 'number') {
+            pushPart(String(el));
+          } else if (isPlainRecord(el)) {
+            const formatted = formatCredentialRecord(el);
+            if (formatted) pushPart(formatted);
+            const hasNestedReply =
+              el.replay !== undefined ||
+              el.reply !== undefined ||
+              el.replies !== undefined ||
+              el.replay_api !== undefined ||
+              Array.isArray(el.codes);
+            if (hasNestedReply) {
+              scanContainer(el, depth + 1);
+            } else if (!formatted) {
+              const beforeLen = parts.length;
+              scanContainer(el, depth + 1);
+              if (parts.length === beforeLen) pushPart(JSON.stringify(el));
+            }
+          }
         }
       } else if (isPlainRecord(v)) {
         const formatted = formatCredentialRecord(v);
@@ -1088,8 +1183,20 @@ export function extractFullProviderReply(
       }
     }
 
-    // 5. Nested wrapper containers
+    // 5. Nested wrapper containers (skip `node.data` when `node` is already an order entry echoing customer inputs)
+    const isOrderEntryEchoingInputs =
+      (node.order_id !== undefined || entryHasStatusField(node) || node.replay_api !== undefined) &&
+      isPlainRecord(node.data) &&
+      node.data.status === undefined &&
+      node.data.replay_api === undefined &&
+      node.data.replay === undefined &&
+      node.data.code === undefined &&
+      node.data.codes === undefined &&
+      node.data.pin === undefined &&
+      node.data.serial === undefined;
+
     for (const wrapKey of ['data', 'order', 'details', 'result']) {
+      if (wrapKey === 'data' && isOrderEntryEchoingInputs) continue;
       if (isPlainRecord(node[wrapKey])) {
         scanContainer(node[wrapKey], depth + 1);
       }
@@ -1280,6 +1387,11 @@ export function parseRetryAfterSeconds(headerVal: string | null | undefined, par
       const n = Number(obj[key]);
       if (Number.isFinite(n) && n > 0) return Math.min(3600, Math.ceil(n));
     }
+    const codeStr = String(obj.code ?? obj.error_code ?? '').trim();
+    if (codeStr === '111') {
+      // Ahminix / Technorex code 111 = "Try again after 1 minute"
+      return 60;
+    }
   }
   return null;
 }
@@ -1293,12 +1405,14 @@ export function isRateLimitPayloadOrStatus(
   const bodyObj = isPlainRecord(parsedBody) ? parsedBody : null;
   const codeStr = String(bodyObj?.code ?? bodyObj?.error_code ?? '').trim();
   const msg = String(bodyObj?.message ?? bodyObj?.error ?? bodyObj?.msg ?? rawText ?? '').toLowerCase();
-  if (codeStr === '429' || codeStr === '114') return true;
+  if (codeStr === '429' || codeStr === '111' || codeStr === '114') return true;
   if (
     msg.includes('too many requests') ||
     msg.includes('rate limit') ||
     msg.includes('ratelimit') ||
     msg.includes('slow down') ||
+    msg.includes('try again after 1 minute') ||
+    msg.includes('try again after') ||
     msg.includes('temporarily blocked') ||
     msg.includes('حظر مؤقت') ||
     msg.includes('طلبات كثيرة') ||
@@ -1535,7 +1649,7 @@ export function buildCatalogFetchRequestSpec(
 } {
   const cfg = parseProviderProtocolConfig(prov.auth_config_json);
   const mode = resolveCatalogProtocolMode(prov);
-  const baseRoot = resolveClientApiBaseRoot(prov.api_url);
+  const baseRoot = resolveClientApiEndpointRoot(prov);
 
   if (mode === 'smm') {
     const endpoint = opts.nextPageUrl || cfg.catalog_url || cfg.order_url || prov.api_url;
@@ -1641,7 +1755,7 @@ export function buildContentTreeRequestSpec(
 } {
   const cfg = parseProviderProtocolConfig(prov.auth_config_json);
   const mode = resolveCatalogProtocolMode(prov);
-  const baseRoot = resolveClientApiBaseRoot(prov.api_url);
+  const baseRoot = resolveClientApiEndpointRoot(prov);
   const catStr = String(categoryId ?? '0').trim() || '0';
   const safeCat = encodeURIComponent(catStr);
 
@@ -1786,8 +1900,86 @@ export function invalidateProviderCatalogCache(providerId?: number): void {
 }
 
 // =============================================================================
-// Provider Presets (Zero-Config Templates) & Smart Auto-Detect Engine
+// Extensible Programmer Registry & Provider Presets (Zero-Config Auto-Binding)
 // =============================================================================
+
+export interface ProgrammerRegistryEntry {
+  key: 'meqdad' | 'technorex' | 'ahminix';
+  labelAr: string;
+  labelEn: string;
+  placeholderUrl: string;
+  /** Whether trailing `/api` in base URL (e.g. https://mhd-game.com/api) is preserved before `/client/api/*` */
+  preserveApiPath: boolean;
+  /** Whether status "accept" immediately marks order completed */
+  acceptCompletesOrder: boolean;
+  auth_type: ProviderAuthTypeValue;
+  auth_config: ProviderProtocolConfig;
+}
+
+/**
+ * Central extensible registry of supported programmer integrations.
+ * To add a new programmer in the future, append one entry here with its
+ * internal rules — the Admin UI will automatically show only the programmer name.
+ */
+export const PROGRAMMER_REGISTRY: Record<'meqdad' | 'technorex' | 'ahminix', ProgrammerRegistryEntry> = {
+  meqdad: {
+    key: 'meqdad',
+    labelAr: 'مقداد',
+    labelEn: 'Meqdad',
+    placeholderUrl: 'https://mhd-game.com/api',
+    preserveApiPath: true,
+    acceptCompletesOrder: false,
+    auth_type: 'api_token',
+    auth_config: {
+      protocol_mode: 'client_api',
+      create_method: 'GET',
+      status_method: 'GET',
+      catalog_method: 'GET',
+      request_format: 'query',
+      status_id_param: 'orders',
+      rate_limit_rpm: 30,
+      min_delay_ms: 750,
+    },
+  },
+  technorex: {
+    key: 'technorex',
+    labelAr: 'تيكنو ريكس',
+    labelEn: 'Technorex',
+    placeholderUrl: 'https://api.alfaore-store.com',
+    preserveApiPath: false,
+    acceptCompletesOrder: true,
+    auth_type: 'api_token',
+    auth_config: {
+      protocol_mode: 'client_api',
+      create_method: 'GET',
+      status_method: 'GET',
+      catalog_method: 'GET',
+      request_format: 'query',
+      status_id_param: 'orders',
+      rate_limit_rpm: 30,
+      min_delay_ms: 750,
+    },
+  },
+  ahminix: {
+    key: 'ahminix',
+    labelAr: 'أحمينكس',
+    labelEn: 'Ahminix',
+    placeholderUrl: 'https://api.example.com',
+    preserveApiPath: false,
+    acceptCompletesOrder: true,
+    auth_type: 'api_token',
+    auth_config: {
+      protocol_mode: 'client_api',
+      create_method: 'GET',
+      status_method: 'GET',
+      catalog_method: 'GET',
+      request_format: 'query',
+      status_id_param: 'orders',
+      rate_limit_rpm: 30,
+      min_delay_ms: 750,
+    },
+  },
+};
 
 export interface ProviderPresetDefinition {
   key: CanonicalProviderType;
@@ -1813,54 +2005,27 @@ export const PROVIDER_PRESETS: Record<CanonicalProviderType, ProviderPresetDefin
   },
   meqdad: {
     key: 'meqdad',
-    labelAr: 'مقداد (Client API)',
-    labelEn: 'Meqdad (Client API)',
-    placeholderUrl: 'https://mhd-game.com/api',
-    auth_type: 'api_token',
-    auth_config: {
-      protocol_mode: 'client_api',
-      create_method: 'GET',
-      status_method: 'GET',
-      catalog_method: 'GET',
-      request_format: 'query',
-      status_id_param: 'orders',
-      rate_limit_rpm: 30,
-      min_delay_ms: 750,
-    },
+    labelAr: PROGRAMMER_REGISTRY.meqdad.labelAr,
+    labelEn: PROGRAMMER_REGISTRY.meqdad.labelEn,
+    placeholderUrl: PROGRAMMER_REGISTRY.meqdad.placeholderUrl,
+    auth_type: PROGRAMMER_REGISTRY.meqdad.auth_type,
+    auth_config: { ...PROGRAMMER_REGISTRY.meqdad.auth_config },
   },
   ahminix: {
     key: 'ahminix',
-    labelAr: 'زين ستور / دايموند / ahminix',
-    labelEn: 'Zein Store / Diamond / ahminix',
-    placeholderUrl: 'https://api.zein-store.com',
-    auth_type: 'api_token',
-    auth_config: {
-      protocol_mode: 'client_api',
-      create_method: 'GET',
-      status_method: 'GET',
-      catalog_method: 'GET',
-      request_format: 'query',
-      status_id_param: 'orders',
-      rate_limit_rpm: 30,
-      min_delay_ms: 750,
-    },
+    labelAr: PROGRAMMER_REGISTRY.ahminix.labelAr,
+    labelEn: PROGRAMMER_REGISTRY.ahminix.labelEn,
+    placeholderUrl: PROGRAMMER_REGISTRY.ahminix.placeholderUrl,
+    auth_type: PROGRAMMER_REGISTRY.ahminix.auth_type,
+    auth_config: { ...PROGRAMMER_REGISTRY.ahminix.auth_config },
   },
   technorex: {
     key: 'technorex',
-    labelAr: 'تيكنوريكس / Alfaore (Client API)',
-    labelEn: 'Technorex / Alfaore (Client API)',
-    placeholderUrl: 'https://api.alfaore-store.com',
-    auth_type: 'api_token',
-    auth_config: {
-      protocol_mode: 'client_api',
-      create_method: 'GET',
-      status_method: 'GET',
-      catalog_method: 'GET',
-      request_format: 'query',
-      status_id_param: 'orders',
-      rate_limit_rpm: 30,
-      min_delay_ms: 750,
-    },
+    labelAr: PROGRAMMER_REGISTRY.technorex.labelAr,
+    labelEn: PROGRAMMER_REGISTRY.technorex.labelEn,
+    placeholderUrl: PROGRAMMER_REGISTRY.technorex.placeholderUrl,
+    auth_type: PROGRAMMER_REGISTRY.technorex.auth_type,
+    auth_config: { ...PROGRAMMER_REGISTRY.technorex.auth_config },
   },
   smm: {
     key: 'smm',
@@ -2122,7 +2287,7 @@ export async function fetchConfiguredProviderProfile(
 
   const cfg = parseProviderProtocolConfig(prov.auth_config_json);
   const mode = resolveCatalogProtocolMode(prov);
-  const baseRoot = resolveClientApiBaseRoot(prov.api_url);
+  const baseRoot = resolveClientApiEndpointRoot(prov);
   const hostLabel = (() => {
     try {
       return new URL(prov.api_url).hostname;
@@ -2260,6 +2425,11 @@ export async function autoDetectAndFetchProviderProfile(
   const existingCfg = parseProviderProtocolConfig(prov.auth_config_json);
   const existingAuth = (String(prov.auth_type || 'api_token').toLowerCase() as ProviderAuthTypeValue) || 'api_token';
   const baseRoot = resolveClientApiBaseRoot(cleanUrl);
+  const endpointRoot = resolveClientApiEndpointRoot(prov);
+  const cleanWithoutClientApi = cleanUrl.replace(
+    /\/client\/api(?:\/(?:products|profile|check|content(?:\/[^/?#]*)?|newOrder.*))?$/i,
+    ''
+  );
   const originRoot = (() => {
     try {
       return new URL(cleanUrl).origin;
@@ -2304,9 +2474,20 @@ export async function autoDetectAndFetchProviderProfile(
   if (existingCfg.min_delay_ms !== undefined) preservedDevExtras.min_delay_ms = existingCfg.min_delay_ms;
   if (existingCfg.max_pages !== undefined) preservedDevExtras.max_pages = existingCfg.max_pages;
 
-  const clientApiProfileUrls = Array.from(
-    new Set([`${baseRoot}/client/api/profile`, `${originRoot}/client/api/profile`].filter((u) => safeCheck(u)))
+  const candidateRootsOrder =
+    rawPtype === 'meqdad'
+      ? [endpointRoot, cleanWithoutClientApi, baseRoot, originRoot]
+      : [baseRoot, originRoot, cleanWithoutClientApi];
+  const uniqueClientRoots = Array.from(
+    new Set(candidateRootsOrder.map((r) => String(r || '').replace(/\/+$/, '')).filter((r) => Boolean(r) && safeCheck(r)))
   );
+
+  const clientApiEntries = uniqueClientRoots.map((root) => ({
+    root,
+    profileUrl: `${root}/client/api/profile`,
+    productsUrl: `${root}/client/api/products`,
+  }));
+
   const smmEndpointUrls = Array.from(
     new Set(
       [
@@ -2333,77 +2514,88 @@ export async function autoDetectAndFetchProviderProfile(
 
   const clientTypeForWin: CanonicalProviderType =
     rawPtype === 'technorex' || rawPtype === 'ahminix' ? rawPtype : 'meqdad';
+  const isExplicitClientProgrammer =
+    rawPtype === 'meqdad' || rawPtype === 'technorex' || rawPtype === 'ahminix';
 
   const clientStrategies: ProbeStrategy[] = [];
-  for (const profUrl of clientApiProfileUrls) {
-    clientStrategies.push(
-      {
-        label: `client_api:api_token:${profUrl}`,
-        providerType: clientTypeForWin,
-        authType: 'api_token',
-        protocolMode: 'client_api',
-        url: profUrl,
-        method: 'GET',
-        format: 'query',
-        configPatch: {
-          ...PROVIDER_PRESETS[clientTypeForWin].auth_config,
-        },
-      },
-      {
-        label: `client_api:bearer:${profUrl}`,
-        providerType: clientTypeForWin,
-        authType: 'bearer',
-        protocolMode: 'client_api',
-        url: profUrl,
-        method: 'GET',
-        format: 'query',
-        configPatch: {
-          ...PROVIDER_PRESETS[clientTypeForWin].auth_config,
-        },
-      },
-      {
-        label: `client_api:x_api_key:${profUrl}`,
-        providerType: clientTypeForWin,
-        authType: 'x_api_key',
-        protocolMode: 'client_api',
-        url: profUrl,
-        method: 'GET',
-        format: 'query',
-        configPatch: {
-          ...PROVIDER_PRESETS[clientTypeForWin].auth_config,
-          header_name: existingCfg.header_name || 'X-API-Key',
-        },
-      },
-      {
-        label: `client_api:query_body:${profUrl}`,
-        providerType: clientTypeForWin,
-        authType: 'query_body',
-        protocolMode: 'client_api',
-        url: profUrl,
-        method: 'GET',
-        format: 'query',
-        configPatch: {
-          ...PROVIDER_PRESETS[clientTypeForWin].auth_config,
-          param_name: existingCfg.param_name || 'token',
-        },
-      }
-    );
-  }
-  // Fallback Client API products probe in case /profile is disabled on a valid Client API host
-  if (safeCheck(`${baseRoot}/client/api/products`)) {
+  for (const entry of clientApiEntries) {
     clientStrategies.push({
-      label: 'client_api:products_probe',
+      label: `client_api:api_token:${entry.profileUrl}`,
       providerType: clientTypeForWin,
       authType: 'api_token',
       protocolMode: 'client_api',
-      url: `${baseRoot}/client/api/products`,
+      url: entry.profileUrl,
       method: 'GET',
       format: 'query',
       configPatch: {
         ...PROVIDER_PRESETS[clientTypeForWin].auth_config,
+        api_base_root: entry.root,
       },
-      fallbackCatalogCheck: true,
     });
+    if (!isExplicitClientProgrammer) {
+      clientStrategies.push(
+        {
+          label: `client_api:bearer:${entry.profileUrl}`,
+          providerType: clientTypeForWin,
+          authType: 'bearer',
+          protocolMode: 'client_api',
+          url: entry.profileUrl,
+          method: 'GET',
+          format: 'query',
+          configPatch: {
+            ...PROVIDER_PRESETS[clientTypeForWin].auth_config,
+            api_base_root: entry.root,
+          },
+        },
+        {
+          label: `client_api:x_api_key:${entry.profileUrl}`,
+          providerType: clientTypeForWin,
+          authType: 'x_api_key',
+          protocolMode: 'client_api',
+          url: entry.profileUrl,
+          method: 'GET',
+          format: 'query',
+          configPatch: {
+            ...PROVIDER_PRESETS[clientTypeForWin].auth_config,
+            api_base_root: entry.root,
+            header_name: existingCfg.header_name || 'X-API-Key',
+          },
+        },
+        {
+          label: `client_api:query_body:${entry.profileUrl}`,
+          providerType: clientTypeForWin,
+          authType: 'query_body',
+          protocolMode: 'client_api',
+          url: entry.profileUrl,
+          method: 'GET',
+          format: 'query',
+          configPatch: {
+            ...PROVIDER_PRESETS[clientTypeForWin].auth_config,
+            api_base_root: entry.root,
+            param_name: existingCfg.param_name || 'token',
+          },
+        }
+      );
+    }
+  }
+  // Fallback Client API products probe in case /profile is disabled on a valid Client API host
+  for (const entry of clientApiEntries) {
+    if (safeCheck(entry.productsUrl)) {
+      clientStrategies.push({
+        label: `client_api:products_probe:${entry.productsUrl}`,
+        providerType: clientTypeForWin,
+        authType: 'api_token',
+        protocolMode: 'client_api',
+        url: entry.productsUrl,
+        method: 'GET',
+        format: 'query',
+        configPatch: {
+          ...PROVIDER_PRESETS[clientTypeForWin].auth_config,
+          api_base_root: entry.root,
+        },
+        fallbackCatalogCheck: true,
+      });
+    }
   }
 
   const smmStrategies: ProbeStrategy[] = [];
@@ -2479,12 +2671,15 @@ export async function autoDetectAndFetchProviderProfile(
     );
   }
 
-  // Order candidates based on URL shape & provider_type hint
+  // Order candidates based on explicit programmer choice or URL shape
   let orderedStrategies: ProbeStrategy[];
   const looksLikeSmmUrl = /\/api\/v\d+\/?$/i.test(cleanUrl) || cleanUrl.toLowerCase().includes('smm');
   const looksLikeRestUrl = /\/v\d+(?:\/(?:orders|profile|balance))?\/?$/i.test(cleanUrl);
 
-  if (rawPtype === 'smm' || (rawPtype === 'auto' && looksLikeSmmUrl)) {
+  if (isExplicitClientProgrammer) {
+    // Honor the selected programmer (`meqdad`, `technorex`, `ahminix`) strictly without mutating protocol type
+    orderedStrategies = clientStrategies;
+  } else if (rawPtype === 'smm' || (rawPtype === 'auto' && looksLikeSmmUrl)) {
     orderedStrategies = [...smmStrategies, ...clientStrategies, ...restStrategies];
   } else if (rawPtype === 'custom_rest' || (rawPtype === 'auto' && looksLikeRestUrl)) {
     orderedStrategies = [...restStrategies, ...clientStrategies, ...smmStrategies];

@@ -769,127 +769,30 @@ export function renderProvidersTab() {
 
   const getProviderTypeLabel = (ptype) => {
     const norm = normalizeProviderTypeForUi(ptype);
-    if (norm === 'auto') return isAr ? 'كشف تلقائي' : 'Auto-Detect';
-    if (norm === 'technorex') return isAr ? 'تيكنوريكس' : 'Technorex';
-    if (norm === 'ahminix') return isAr ? 'زين ستور / دايموند' : 'Zein Store / ahminix';
-    if (norm === 'smm') return isAr ? 'SMM Panel قياسي' : 'SMM Panel';
-    if (norm === 'custom_rest') return isAr ? 'REST مخصص' : 'Custom REST';
+    if (norm === 'technorex') return isAr ? 'تيكنو ريكس' : 'Technorex';
+    if (norm === 'ahminix') return isAr ? 'أحمينكس' : 'Ahminix';
+    if (norm === 'meqdad') return isAr ? 'مقداد' : 'Meqdad';
+    if (norm === 'auto') return isAr ? 'تلقائي' : 'Auto';
     return isAr ? 'مقداد' : 'Meqdad';
   };
 
   const PROVIDER_PRESETS_UI = {
-    auto: {
-      placeholder: 'https://mhd-game.com/api',
-      auth_type: 'api_token',
-      auth_config: { protocol_mode: 'auto', rate_limit_rpm: 30, min_delay_ms: 750 },
-    },
     meqdad: {
       placeholder: 'https://mhd-game.com/api',
-      auth_type: 'api_token',
-      auth_config: {
-        protocol_mode: 'client_api',
-        create_method: 'GET',
-        status_method: 'GET',
-        catalog_method: 'GET',
-        request_format: 'query',
-        status_id_param: 'orders',
-        rate_limit_rpm: 30,
-        min_delay_ms: 750,
-      },
-    },
-    smm: {
-      placeholder: 'https://smm-provider.example/api/v2',
-      auth_type: 'api_token',
-      auth_config: {
-        protocol_mode: 'smm',
-        create_method: 'POST',
-        status_method: 'POST',
-        catalog_method: 'POST',
-        request_format: 'form',
-        create_action: 'add',
-        status_action: 'status',
-        services_action: 'services',
-        status_id_param: 'order',
-        service_param: 'service',
-        qty_param: 'quantity',
-        param_name: 'key',
-        rate_limit_rpm: 40,
-        min_delay_ms: 500,
-      },
-    },
-    ahminix: {
-      placeholder: 'https://api.zein-store.com',
-      auth_type: 'api_token',
-      auth_config: {
-        protocol_mode: 'client_api',
-        create_method: 'GET',
-        status_method: 'GET',
-        catalog_method: 'GET',
-        request_format: 'query',
-        status_id_param: 'orders',
-        rate_limit_rpm: 30,
-        min_delay_ms: 750,
-      },
     },
     technorex: {
-      placeholder: 'https://api.alfaore-store.com',
-      auth_type: 'api_token',
-      auth_config: {
-        protocol_mode: 'client_api',
-        create_method: 'GET',
-        status_method: 'GET',
-        catalog_method: 'GET',
-        request_format: 'query',
-        status_id_param: 'orders',
-        rate_limit_rpm: 30,
-        min_delay_ms: 750,
-      },
+      placeholder: 'https://example.com',
     },
-    custom_rest: {
-      placeholder: 'https://api.vendor.example/v1/orders',
-      auth_type: 'bearer',
-      auth_config: {
-        protocol_mode: 'generic_rest',
-        create_method: 'POST',
-        status_method: 'GET',
-        catalog_method: 'GET',
-        request_format: 'json',
-        status_id_param: 'order_id',
-        rate_limit_rpm: 30,
-        min_delay_ms: 750,
-      },
+    ahminix: {
+      placeholder: 'https://example.com',
     },
   };
 
   const PROVIDER_TYPE_OPTIONS = [
-    { value: 'auto', label: isAr ? 'كشف تلقائي (Auto-Detect)' : 'Auto-Detect (Smart)' },
-    { value: 'meqdad', label: isAr ? 'مقداد (Client API)' : 'Meqdad (Client API)' },
-    { value: 'smm', label: isAr ? 'SMM Panel قياسي' : 'SMM Panel Standard' },
-    { value: 'ahminix', label: isAr ? 'زين ستور / دايموند (Client API)' : 'Zein Store / Diamond' },
-    { value: 'technorex', label: isAr ? 'تيكنوريكس (Client API)' : 'Technorex (Client API)' },
-    { value: 'custom_rest', label: isAr ? 'REST / بطاقات مخصص' : 'Custom REST API' },
+    { value: 'meqdad', label: isAr ? 'مقداد' : 'Meqdad' },
+    { value: 'technorex', label: isAr ? 'تيكنو ريكس' : 'Technorex' },
+    { value: 'ahminix', label: isAr ? 'أحمينكس' : 'Ahminix' },
   ];
-
-  const AUTH_TYPE_OPTIONS = [
-    { value: 'api_token', label: isAr ? 'افتراضي (api-token / key)' : 'Default (api-token / key)' },
-    { value: 'bearer', label: 'Authorization: Bearer' },
-    { value: 'x_api_key', label: 'Header (X-API-Key)' },
-    { value: 'query_body', label: isAr ? 'بارامتر Query/Body (key/token)' : 'Query/Body Param' },
-    { value: 'basic', label: 'Basic Auth (Username + Password)' },
-    { value: 'hmac', label: 'HMAC-SHA256 Signature' },
-    { value: 'custom_headers', label: isAr ? 'ترويسات مخصصة' : 'Custom Headers' },
-  ];
-
-  const parseAuthConfigSafe = (raw) => {
-    if (!raw) return {};
-    if (typeof raw === 'object' && !Array.isArray(raw)) return raw;
-    try {
-      const parsed = JSON.parse(String(raw));
-      return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
-    } catch {
-      return {};
-    }
-  };
 
   const fetchProviderProfileInfo = async (pr) => {
     setState({ providerProfileBusy: { ...(state.providerProfileBusy || {}), [pr.id]: true } });
@@ -924,329 +827,6 @@ export function renderProvidersTab() {
     }
   };
 
-  const buildDeveloperOptionsPanel = (
-    initialAuthType = 'api_token',
-    initialCfgRaw = {},
-    initialNotes = ''
-  ) => {
-    const cfg = parseAuthConfigSafe(initialCfgRaw);
-    let dirty = false;
-    const inputCls =
-      'w-full rounded-lg border border-sky-200 dark:border-slate-700 bg-white dark:bg-[#0B0F17] px-2.5 py-1.5 text-xs font-mono-num text-slate-900 dark:text-white placeholder:text-slate-400 dark:placeholder:text-slate-500';
-
-    const authTypeSel = el(
-      'select',
-      { className: inputCls },
-      ...AUTH_TYPE_OPTIONS.map((opt) =>
-        el('option', { value: opt.value, text: opt.label, selected: (initialAuthType || 'api_token') === opt.value })
-      )
-    );
-    const orderUrlIn = el('input', {
-      type: 'url',
-      dir: 'ltr',
-      value: cfg.order_url || '',
-      placeholder: isAr ? 'رابط إنشاء الطلب (اختياري)' : 'Order URL override (optional)',
-      className: inputCls,
-    });
-    const statusUrlIn = el('input', {
-      type: 'url',
-      dir: 'ltr',
-      value: cfg.status_url || '',
-      placeholder: isAr ? 'رابط الاستعلام {id} (اختياري)' : 'Status URL override {id}',
-      className: inputCls,
-    });
-    const createMethodSel = el(
-      'select',
-      { className: inputCls },
-      ...['AUTO', 'POST', 'GET'].map((m) =>
-        el('option', { value: m, text: `${isAr ? 'إنشاء:' : 'Create:'} ${m}`, selected: (cfg.create_method || 'AUTO') === m })
-      )
-    );
-    const statusMethodSel = el(
-      'select',
-      { className: inputCls },
-      ...['AUTO', 'GET', 'POST'].map((m) =>
-        el('option', { value: m, text: `${isAr ? 'استعلام:' : 'Status:'} ${m}`, selected: (cfg.status_method || 'AUTO') === m })
-      )
-    );
-    const reqFmtSel = el(
-      'select',
-      { className: inputCls },
-      ...[
-        { value: 'auto', label: isAr ? 'الصيغة: تلقائي' : 'Format: Auto' },
-        { value: 'json', label: 'JSON Body' },
-        { value: 'form', label: 'Form URL-Encoded' },
-        { value: 'query', label: 'Query Params' },
-      ].map((f) => el('option', { value: f.value, text: f.label, selected: (cfg.request_format || 'auto') === f.value }))
-    );
-    const statusIdParamIn = el('input', {
-      type: 'text',
-      dir: 'ltr',
-      value: cfg.status_id_param || '',
-      placeholder: 'orders / order / id',
-      className: inputCls,
-    });
-    const paramNameIn = el('input', {
-      type: 'text',
-      dir: 'ltr',
-      value: cfg.param_name || '',
-      placeholder: 'key / token',
-      className: inputCls,
-    });
-    const headerNameIn = el('input', {
-      type: 'text',
-      dir: 'ltr',
-      value: cfg.header_name || '',
-      placeholder: 'X-API-Key',
-      className: inputCls,
-    });
-    const userIn = el('input', {
-      type: 'text',
-      dir: 'ltr',
-      value: cfg.username || cfg.basic_user || '',
-      placeholder: 'Username',
-      className: inputCls,
-    });
-    const passIn = el('input', {
-      type: 'password',
-      dir: 'ltr',
-      value: cfg.password || cfg.basic_pass || '',
-      placeholder: 'Password',
-      className: inputCls,
-    });
-    const webhookSecretIn = el('input', {
-      type: 'text',
-      dir: 'ltr',
-      value: cfg.webhook_secret || '',
-      placeholder: 'Webhook Secret',
-      className: inputCls,
-    });
-    const catalogUrlIn = el('input', {
-      type: 'url',
-      dir: 'ltr',
-      value: cfg.catalog_url || '',
-      placeholder: isAr ? 'رابط سحب الكتالوج (اختياري)' : 'Catalog Pull URL',
-      className: inputCls,
-    });
-    const categoriesUrlIn = el('input', {
-      type: 'url',
-      dir: 'ltr',
-      value: cfg.categories_url || '',
-      placeholder: isAr ? 'رابط التصنيفات {id} (اختياري)' : 'Categories URL {id}',
-      className: inputCls,
-    });
-    const catalogMethodSel = el(
-      'select',
-      { className: inputCls },
-      ...['AUTO', 'GET', 'POST'].map((m) =>
-        el('option', { value: m, text: `${isAr ? 'سحب:' : 'Pull:'} ${m}`, selected: (cfg.catalog_method || 'AUTO') === m })
-      )
-    );
-    const servicesActionIn = el('input', {
-      type: 'text',
-      dir: 'ltr',
-      value: cfg.services_action || '',
-      placeholder: 'services / products',
-      className: inputCls,
-    });
-    const pageParamIn = el('input', {
-      type: 'text',
-      dir: 'ltr',
-      value: cfg.page_param || '',
-      placeholder: 'page',
-      className: inputCls,
-    });
-    const limitParamIn = el('input', {
-      type: 'text',
-      dir: 'ltr',
-      value: cfg.limit_param || '',
-      placeholder: 'limit',
-      className: inputCls,
-    });
-    const maxPagesIn = el('input', {
-      type: 'number',
-      min: '1',
-      max: '200',
-      value: cfg.max_pages !== undefined ? String(cfg.max_pages) : '',
-      placeholder: '25',
-      className: inputCls,
-    });
-    const rateLimitRpmIn = el('input', {
-      type: 'number',
-      min: '1',
-      max: '600',
-      value: cfg.rate_limit_rpm !== undefined ? String(cfg.rate_limit_rpm) : '',
-      placeholder: '30',
-      className: inputCls,
-    });
-    const minDelayMsIn = el('input', {
-      type: 'number',
-      min: '0',
-      max: '30000',
-      step: '50',
-      value: cfg.min_delay_ms !== undefined ? String(cfg.min_delay_ms) : '',
-      placeholder: '750',
-      className: inputCls,
-    });
-    const devNotesIn = el('input', {
-      type: 'text',
-      value: initialNotes || '',
-      placeholder: isAr ? 'ملاحظات إدارية (اختياري)' : 'Admin notes (optional)',
-      className: inputCls,
-    });
-
-    const allControls = [
-      authTypeSel,
-      orderUrlIn,
-      statusUrlIn,
-      createMethodSel,
-      statusMethodSel,
-      reqFmtSel,
-      statusIdParamIn,
-      paramNameIn,
-      headerNameIn,
-      userIn,
-      passIn,
-      webhookSecretIn,
-      catalogUrlIn,
-      categoriesUrlIn,
-      catalogMethodSel,
-      servicesActionIn,
-      pageParamIn,
-      limitParamIn,
-      maxPagesIn,
-      rateLimitRpmIn,
-      minDelayMsIn,
-      devNotesIn,
-    ];
-    for (const ctrl of allControls) {
-      ctrl.addEventListener('change', () => {
-        dirty = true;
-      });
-      ctrl.addEventListener('input', () => {
-        dirty = true;
-      });
-    }
-
-    const applyPresetToControls = (ptype) => {
-      const preset = PROVIDER_PRESETS_UI[normalizeProviderTypeForUi(ptype)] || PROVIDER_PRESETS_UI.auto;
-      const pCfg = preset.auth_config || {};
-      authTypeSel.value = preset.auth_type || 'api_token';
-      createMethodSel.value = pCfg.create_method || 'AUTO';
-      statusMethodSel.value = pCfg.status_method || 'AUTO';
-      catalogMethodSel.value = pCfg.catalog_method || 'AUTO';
-      reqFmtSel.value = pCfg.request_format || 'auto';
-      statusIdParamIn.value = pCfg.status_id_param || '';
-      paramNameIn.value = pCfg.param_name || '';
-      servicesActionIn.value = pCfg.services_action || '';
-      rateLimitRpmIn.value = pCfg.rate_limit_rpm !== undefined ? String(pCfg.rate_limit_rpm) : '';
-      minDelayMsIn.value = pCfg.min_delay_ms !== undefined ? String(pCfg.min_delay_ms) : '';
-      dirty = false;
-    };
-
-    const node = el(
-      'details',
-      { className: 'rounded-xl border border-slate-200/80 dark:border-slate-800 bg-slate-50/70 dark:bg-[#0B0F17]/70 px-3 py-2' },
-      el('summary', {
-        className: 'cursor-pointer text-[11px] font-semibold text-slate-500 dark:text-slate-400 hover:text-[#0284C7] select-none list-none flex items-center justify-between gap-2',
-        text: isAr ? '⚙️ إعدادات المبرمجين (اختياري)' : '⚙️ Developer Settings (Optional)',
-      }),
-      el(
-        'div',
-        { className: 'mt-3 pt-3 border-t border-slate-200/70 dark:border-slate-800 space-y-3 text-[11px]' },
-        el(
-          'div',
-          { className: 'grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5' },
-          el('div', {}, el('label', { className: 'block text-slate-500 mb-1', text: isAr ? 'طريقة المصادقة' : 'Auth Type' }), authTypeSel),
-          el('div', {}, el('label', { className: 'block text-slate-500 mb-1', text: isAr ? 'رابط إنشاء الطلب' : 'Create Order URL' }), orderUrlIn),
-          el('div', {}, el('label', { className: 'block text-slate-500 mb-1', text: isAr ? 'رابط الاستعلام ({id})' : 'Status Check URL ({id})' }), statusUrlIn),
-          el('div', {}, el('label', { className: 'block text-slate-500 mb-1', text: isAr ? 'بارامتر معرف الطلب' : 'Status ID Param' }), statusIdParamIn),
-          el('div', {}, el('label', { className: 'block text-slate-500 mb-1', text: isAr ? 'نوع طلب الإنشاء' : 'Create Method' }), createMethodSel),
-          el('div', {}, el('label', { className: 'block text-slate-500 mb-1', text: isAr ? 'نوع طلب الاستعلام' : 'Status Method' }), statusMethodSel),
-          el('div', {}, el('label', { className: 'block text-slate-500 mb-1', text: isAr ? 'تنسيق البيانات' : 'Payload Format' }), reqFmtSel),
-          el('div', {}, el('label', { className: 'block text-slate-500 mb-1', text: isAr ? 'اسم بارامتر التوكن' : 'Token Param Name' }), paramNameIn),
-          el('div', {}, el('label', { className: 'block text-slate-500 mb-1', text: isAr ? 'اسم Header التوكن' : 'Token Header Name' }), headerNameIn),
-          el('div', {}, el('label', { className: 'block text-slate-500 mb-1', text: 'Username' }), userIn),
-          el('div', {}, el('label', { className: 'block text-slate-500 mb-1', text: 'Password' }), passIn),
-          el('div', {}, el('label', { className: 'block text-slate-500 mb-1', text: 'Webhook Secret' }), webhookSecretIn)
-        ),
-        el(
-          'div',
-          { className: 'pt-2 border-t border-slate-200/70 dark:border-slate-800 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5' },
-          el('div', {}, el('label', { className: 'block text-slate-500 mb-1', text: isAr ? 'رابط سحب الكتالوج' : 'Catalog URL' }), catalogUrlIn),
-          el('div', {}, el('label', { className: 'block text-slate-500 mb-1', text: isAr ? 'رابط التصنيفات ({id})' : 'Categories URL ({id})' }), categoriesUrlIn),
-          el('div', {}, el('label', { className: 'block text-slate-500 mb-1', text: isAr ? 'نوع طلب السحب' : 'Catalog Method' }), catalogMethodSel),
-          el('div', {}, el('label', { className: 'block text-slate-500 mb-1', text: isAr ? 'إجراء الخدمات (action)' : 'Services Action' }), servicesActionIn),
-          el('div', {}, el('label', { className: 'block text-slate-500 mb-1', text: isAr ? 'أقصى طلبات/دقيقة (RPM)' : 'Max RPM' }), rateLimitRpmIn),
-          el('div', {}, el('label', { className: 'block text-slate-500 mb-1', text: isAr ? 'الفاصل بين الطلبات (ms)' : 'Min Delay (ms)' }), minDelayMsIn),
-          el('div', {}, el('label', { className: 'block text-slate-500 mb-1', text: isAr ? 'بارامتر الترقيم' : 'Page Param' }), pageParamIn),
-          el('div', {}, el('label', { className: 'block text-slate-500 mb-1', text: isAr ? 'بارامتر الحجم (limit)' : 'Limit Param' }), limitParamIn),
-          el('div', {}, el('label', { className: 'block text-slate-500 mb-1', text: isAr ? 'أقصى صفحات السحب' : 'Max Pages' }), maxPagesIn),
-          el('div', { className: 'sm:col-span-2 lg:col-span-3' }, el('label', { className: 'block text-slate-500 mb-1', text: isAr ? 'ملاحظات' : 'Notes' }), devNotesIn)
-        )
-      )
-    );
-
-    const getValues = () => {
-      const nextCfg = { ...cfg };
-      const assignOrDelete = (k, val) => {
-        const clean = String(val || '').trim();
-        if (clean) nextCfg[k] = clean;
-        else delete nextCfg[k];
-      };
-      assignOrDelete('order_url', orderUrlIn.value);
-      assignOrDelete('status_url', statusUrlIn.value);
-      assignOrDelete('status_id_param', statusIdParamIn.value);
-      assignOrDelete('param_name', paramNameIn.value);
-      assignOrDelete('header_name', headerNameIn.value);
-      assignOrDelete('username', userIn.value);
-      if (userIn.value.trim()) nextCfg.basic_user = userIn.value.trim();
-      else delete nextCfg.basic_user;
-      if (passIn.value) {
-        nextCfg.password = passIn.value;
-        nextCfg.basic_pass = passIn.value;
-      } else {
-        delete nextCfg.password;
-        delete nextCfg.basic_pass;
-      }
-      assignOrDelete('webhook_secret', webhookSecretIn.value);
-      assignOrDelete('catalog_url', catalogUrlIn.value);
-      assignOrDelete('categories_url', categoriesUrlIn.value);
-      assignOrDelete('services_action', servicesActionIn.value);
-      assignOrDelete('page_param', pageParamIn.value);
-      assignOrDelete('limit_param', limitParamIn.value);
-      if (catalogMethodSel.value && catalogMethodSel.value !== 'AUTO') nextCfg.catalog_method = catalogMethodSel.value;
-      else delete nextCfg.catalog_method;
-      if (createMethodSel.value && createMethodSel.value !== 'AUTO') nextCfg.create_method = createMethodSel.value;
-      else delete nextCfg.create_method;
-      if (statusMethodSel.value && statusMethodSel.value !== 'AUTO') nextCfg.status_method = statusMethodSel.value;
-      else delete nextCfg.status_method;
-      if (reqFmtSel.value && reqFmtSel.value !== 'auto') nextCfg.request_format = reqFmtSel.value;
-      else delete nextCfg.request_format;
-
-      const rpmRaw = String(rateLimitRpmIn.value || '').trim();
-      if (rpmRaw && Number(rpmRaw) > 0) nextCfg.rate_limit_rpm = Math.min(600, Math.max(1, Math.floor(Number(rpmRaw))));
-      else delete nextCfg.rate_limit_rpm;
-
-      const delayRaw = String(minDelayMsIn.value || '').trim();
-      if (delayRaw !== '' && Number(delayRaw) >= 0) nextCfg.min_delay_ms = Math.min(30000, Math.max(0, Math.floor(Number(delayRaw))));
-      else delete nextCfg.min_delay_ms;
-
-      const pagesRaw = String(maxPagesIn.value || '').trim();
-      if (pagesRaw && Number(pagesRaw) > 0) nextCfg.max_pages = Math.min(200, Math.max(1, Math.floor(Number(pagesRaw))));
-      else delete nextCfg.max_pages;
-
-      return {
-        isDirty: dirty,
-        auth_type: authTypeSel.value || 'api_token',
-        auth_config: nextCfg,
-        notes: devNotesIn.value.trim(),
-      };
-    };
-
-    return { node, getValues, applyPresetToControls };
-  };
-
   const getPlaceholderForType = (ptype) => {
     const preset = PROVIDER_PRESETS_UI[normalizeProviderTypeForUi(ptype)];
     return preset?.placeholder || 'https://mhd-game.com/api';
@@ -1274,12 +854,10 @@ export function renderProvidersTab() {
   const typeSel = el(
     'select',
     { className: 'w-full rounded-xl border border-sky-200 dark:border-slate-700 bg-white dark:bg-[#0B0F17] px-3 py-2 text-xs text-slate-900 dark:text-white' },
-    ...PROVIDER_TYPE_OPTIONS.map((opt) => el('option', { value: opt.value, text: opt.label, selected: opt.value === 'auto' }))
+    ...PROVIDER_TYPE_OPTIONS.map((opt) => el('option', { value: opt.value, text: opt.label, selected: opt.value === 'meqdad' }))
   );
-  const addDevPanel = buildDeveloperOptionsPanel('api_token', PROVIDER_PRESETS_UI.auto.auth_config, '');
   typeSel.addEventListener('change', () => {
     urlIn.placeholder = getPlaceholderForType(typeSel.value);
-    addDevPanel.applyPresetToControls(typeSel.value);
   });
 
   const addSubmitBtn = el('button', {
@@ -1312,9 +890,8 @@ export function renderProvidersTab() {
         onSubmit: async (e) => {
           e.preventDefault();
           const chosenType = normalizeProviderTypeForUi(typeSel.value);
-          const adv = addDevPanel.getValues();
           addSubmitBtn.disabled = true;
-          addSubmitBtn.textContent = isAr ? 'جاري الفحص والربط التلقائي...' : 'Detecting & Connecting...';
+          addSubmitBtn.textContent = isAr ? 'جاري الفحص والربط التلقائي...' : 'Connecting...';
           try {
             const payload = {
               name: nameIn.value.trim(),
@@ -1322,12 +899,7 @@ export function renderProvidersTab() {
               api_token: tokenIn.value.trim(),
               provider_type: chosenType,
               auto_connect: true,
-              notes: adv.notes,
             };
-            if (adv.isDirty) {
-              payload.auth_type = adv.auth_type;
-              payload.auth_config = adv.auth_config;
-            }
             const res = await apiFetch('/api/admin/providers', {
               method: 'POST',
               body: payload,
@@ -1366,8 +938,8 @@ export function renderProvidersTab() {
           el('p', {
             className: 'text-[11px] text-slate-500 dark:text-slate-400',
             text: isAr
-              ? 'أدخل الاسم والرابط ومفتاح API فقط — وسيقوم النظام بالربط والتعرف على البروتوكول وجلب الرصيد تلقائياً.'
-              : 'Enter Name, API URL, and API Key — protocol detection and connection test run automatically.',
+              ? 'أدخل اسم المزوّد والرابط ومفتاح API واختر المبرمج فقط — وسيتم الربط وتطبيق قواعد التشغيل تلقائياً.'
+              : 'Enter Name, Website URL, API Key, and select the Programmer — integration rules and balance check run automatically.',
           })
         ),
         el('div', { className: 'flex flex-wrap items-center gap-2' },
@@ -1395,15 +967,14 @@ export function renderProvidersTab() {
         'div',
         { className: 'grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3' },
         el('div', {}, el('label', { className: 'block text-[11px] font-semibold text-slate-600 dark:text-slate-300 mb-1', text: isAr ? 'اسم المزوّد' : 'Provider Name' }), nameIn),
-        el('div', {}, el('label', { className: 'block text-[11px] font-semibold text-slate-600 dark:text-slate-300 mb-1', text: isAr ? 'رابط الموقع / API' : 'Website / API URL' }), urlIn),
+        el('div', {}, el('label', { className: 'block text-[11px] font-semibold text-slate-600 dark:text-slate-300 mb-1', text: isAr ? 'رابط الموقع' : 'Website URL' }), urlIn),
         el('div', {}, el('label', { className: 'block text-[11px] font-semibold text-slate-600 dark:text-slate-300 mb-1', text: isAr ? 'مفتاح الـ API' : 'API Token / Key' }), tokenIn),
-        el('div', {}, el('label', { className: 'block text-[11px] font-semibold text-slate-600 dark:text-slate-300 mb-1', text: isAr ? 'نوع المزوّد' : 'Provider Type' }), typeSel)
+        el('div', {}, el('label', { className: 'block text-[11px] font-semibold text-slate-600 dark:text-slate-300 mb-1', text: isAr ? 'المبرمج' : 'Programmer' }), typeSel)
       ),
-      addDevPanel.node,
       el('div', { className: 'flex items-center gap-2 pt-0.5' }, addSubmitBtn)
     ),
 
-    // Providers List (Clean Basic Fields + Auto-Connect + Collapsed Optional Developer Panel)
+    // Providers List (Programmer Selector + Name, URL, Token)
     el(
       'div',
       { className: 'space-y-3' },
@@ -1416,11 +987,10 @@ export function renderProvidersTab() {
           ]
         : realProviders.map((pr) => {
             const currentPtype = normalizeProviderTypeForUi(pr.provider_type);
-            const cardDevPanel = buildDeveloperOptionsPanel(
-              pr.auth_type || 'api_token',
-              pr.auth_config_json || '{}',
-              pr.notes || ''
-            );
+            const isProgrammerOption = ['meqdad', 'technorex', 'ahminix'].includes(currentPtype);
+            const cardProgrammerOptions = isProgrammerOption
+              ? PROVIDER_TYPE_OPTIONS
+              : [{ value: currentPtype, label: getProviderTypeLabel(currentPtype) }, ...PROVIDER_TYPE_OPTIONS];
             const cardNameIn = el('input', {
               type: 'text',
               value: pr.name || '',
@@ -1437,13 +1007,12 @@ export function renderProvidersTab() {
             const cardTypeSel = el(
               'select',
               { className: 'w-full rounded-lg border border-sky-200 dark:border-slate-700 bg-white dark:bg-[#0B0F17] px-2.5 py-1.5 text-xs text-slate-900 dark:text-white' },
-              ...PROVIDER_TYPE_OPTIONS.map((opt) =>
+              ...cardProgrammerOptions.map((opt) =>
                 el('option', { value: opt.value, text: opt.label, selected: currentPtype === opt.value })
               )
             );
             cardTypeSel.addEventListener('change', () => {
               cardUrlIn.placeholder = getPlaceholderForType(cardTypeSel.value);
-              cardDevPanel.applyPresetToControls(cardTypeSel.value);
             });
 
             const tokIn = el('input', {
@@ -1482,7 +1051,6 @@ export function renderProvidersTab() {
             });
             cardSaveBtn.addEventListener('click', async () => {
               const chosenType = normalizeProviderTypeForUi(cardTypeSel.value);
-              const adv = cardDevPanel.getValues();
               const nextToken = tokIn.value.trim();
               const nextName = cardNameIn.value.trim() || pr.name;
               const nextUrl = cardUrlIn.value.trim() || pr.api_url;
@@ -1495,15 +1063,9 @@ export function renderProvidersTab() {
                   api_token: nextToken,
                   provider_type: chosenType,
                   is_active: activeCb.checked,
-                  notes: adv.notes,
                   auto_connect: true,
+                  apply_preset: true,
                 };
-                if (adv.isDirty) {
-                  body.auth_type = adv.auth_type;
-                  body.auth_config = adv.auth_config;
-                } else if (chosenType !== currentPtype) {
-                  body.apply_preset = true;
-                }
                 const res = await apiFetch(`/api/admin/providers/${pr.id}`, {
                   method: 'PATCH',
                   body,
@@ -1623,7 +1185,7 @@ export function renderProvidersTab() {
                 'div',
                 { className: 'grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5 pt-1' },
                 el('div', {}, el('label', { className: 'block text-[10px] font-semibold text-slate-500 dark:text-slate-400 mb-1', text: isAr ? 'اسم المزوّد' : 'Provider Name' }), cardNameIn),
-                el('div', {}, el('label', { className: 'block text-[10px] font-semibold text-slate-500 dark:text-slate-400 mb-1', text: isAr ? 'رابط الموقع / API' : 'API URL' }), cardUrlIn),
+                el('div', {}, el('label', { className: 'block text-[10px] font-semibold text-slate-500 dark:text-slate-400 mb-1', text: isAr ? 'رابط الموقع' : 'Website URL' }), cardUrlIn),
                 el(
                   'div',
                   {},
@@ -1633,7 +1195,7 @@ export function renderProvidersTab() {
                 el(
                   'div',
                   { className: 'flex flex-col justify-between' },
-                  el('label', { className: 'block text-[10px] font-semibold text-slate-500 dark:text-slate-400 mb-1', text: isAr ? 'نوع المزوّد' : 'Provider Type' }),
+                  el('label', { className: 'block text-[10px] font-semibold text-slate-500 dark:text-slate-400 mb-1', text: isAr ? 'المبرمج' : 'Programmer' }),
                   el('div', { className: 'flex items-center gap-2' },
                     cardTypeSel,
                     el(
@@ -1645,7 +1207,6 @@ export function renderProvidersTab() {
                   )
                 )
               ),
-              cardDevPanel.node,
 
               // Saved Fetched Profile Summary Strip
               hasSuccessProfile

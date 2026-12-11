@@ -1508,11 +1508,14 @@ export function createPrompt4Router(
     const name = String(req.body?.name || '').trim();
     const apiUrl = String(req.body?.api_url || '').trim();
     const apiToken = String(req.body?.api_token || '').trim();
-    const requestedType = req.body?.provider_type !== undefined ? req.body.provider_type : 'auto';
+    const requestedType = req.body?.provider_type !== undefined ? req.body.provider_type : 'meqdad';
+    const hasCustomAuthCfg =
+      req.body?.auth_config !== undefined || req.body?.auth_config_json !== undefined;
     const presetApplied = applyProviderPresetDefaults(
       requestedType,
       req.body?.auth_type,
-      req.body?.auth_config ?? req.body?.auth_config_json
+      req.body?.auth_config ?? req.body?.auth_config_json,
+      { overwriteProtocolFields: !hasCustomAuthCfg }
     );
     const providerType = presetApplied.provider_type;
     const authType = presetApplied.auth_type;
@@ -1626,9 +1629,16 @@ export function createPrompt4Router(
         ? (req.body?.auth_config ?? req.body?.auth_config_json)
         : existing.auth_config_json;
     const rawAuthInput = req.body?.auth_type !== undefined ? req.body.auth_type : existing.auth_type;
+    const isExplicitProgrammer =
+      nextCanonicalType === 'meqdad' ||
+      nextCanonicalType === 'technorex' ||
+      nextCanonicalType === 'ahminix';
+    const hasCustomAuthCfg =
+      req.body?.auth_config !== undefined || req.body?.auth_config_json !== undefined;
 
     const presetApplied = applyProviderPresetDefaults(nextCanonicalType, rawAuthInput, rawConfigInput, {
-      overwriteProtocolFields: Boolean(req.body?.apply_preset) || (typeChanged && req.body?.auth_config === undefined),
+      overwriteProtocolFields:
+        Boolean(req.body?.apply_preset) || (!hasCustomAuthCfg && (typeChanged || isExplicitProgrammer)),
     });
     const providerType = presetApplied.provider_type;
     const authType = presetApplied.auth_type;
@@ -2464,8 +2474,8 @@ function upsertClonedProduct(
   const minQty = clampSafeQty(item.min_qty, 1);
   const maxQty = clampSafeQty(item.max_qty, Math.max(minQty, 100), minQty);
   let qtyValuesJson = String(item.qty_values_json || '').trim();
-  if (!qtyValuesJson && item.qty_values !== undefined && item.qty_values !== null) {
-    qtyValuesJson = JSON.stringify(item.qty_values);
+  if (!qtyValuesJson && item.qty_values !== undefined) {
+    qtyValuesJson = item.qty_values === null ? 'null' : JSON.stringify(item.qty_values);
   }
   const providerProductType = String(item.provider_product_type || '').trim().slice(0, 60);
   const parentExternalId = String(item.parent_external_id || '').trim().slice(0, 120);

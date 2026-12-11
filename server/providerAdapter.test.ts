@@ -13,19 +13,27 @@ const {
   dispatchOrderToExternalProvider,
   syncExternalProviderOrderStatusDetailed,
   syncOpenProviderOrdersDetailed,
+  translateProviderError,
+  validateProductQuantity,
 } = await import('./helpers.ts');
 const {
+  PROGRAMMER_REGISTRY,
   PROVIDER_PRESETS,
   applyProviderPresetDefaults,
   autoDetectAndFetchProviderProfile,
+  buildCatalogFetchRequestSpec,
+  buildContentTreeRequestSpec,
   buildCreateOrderRequestSpec,
   buildOrderFinalNoteWithSiteDefault,
   buildStatusCheckRequestSpecs,
   extractFullProviderReply,
   extractOrderEntryFromStatusResponse,
+  isRateLimitPayloadOrStatus,
   normalizeProviderStatus,
   parseProviderProtocolConfig,
+  parseRetryAfterSeconds,
   resolveClientApiBaseRoot,
+  resolveClientApiEndpointRoot,
   verifyWebhookSecretConstantTime,
 } = await import('./providerAdapter.ts');
 
@@ -524,4 +532,239 @@ test('autoDetectAndFetchProviderProfile detects Client API, SMM Panel v2, and Be
     globalThis.fetch = originalFetch;
   }
 });
+
+test('preserves Meqdad /api prefix across all Client API endpoints and auto-detects /api/client/api/profile', async () => {
+  assert.ok(PROGRAMMER_REGISTRY.meqdad);
+  assert.ok(PROGRAMMER_REGISTRY.technorex);
+  assert.ok(PROGRAMMER_REGISTRY.ahminix);
+
+  const meqdadProv = {
+    api_url: 'https://mhd-game.com/api',
+    api_token: 'meqdad-tok-1',
+    provider_type: 'meqdad',
+    auth_type: 'api_token',
+    auth_config_json: '{}',
+  };
+  assert.equal(resolveClientApiEndpointRoot(meqdadProv), 'https://mhd-game.com/api');
+
+  const catalogSpec = buildCatalogFetchRequestSpec(meqdadProv);
+  assert.equal(catalogSpec.url, 'https://mhd-game.com/api/client/api/products');
+  assert.equal(catalogSpec.headers['api-token'], 'meqdad-tok-1');
+
+  const contentSpec = buildContentTreeRequestSpec(meqdadProv, 0);
+  assert.equal(contentSpec.url, 'https://mhd-game.com/api/client/api/content/0');
+
+  const orderSpec = buildCreateOrderRequestSpec(meqdadProv, {
+    orderCode: 'ORD-MEQ-1',
+    orderUuid: '11111111-1111-4111-8111-111111111111',
+    productCode: '364',
+    productNameEn: 'UC 60',
+    quantity: 1,
+    inputs: { playerId: 'test' },
+  });
+  const orderUrl = new URL(orderSpec.url);
+  assert.equal(orderUrl.pathname, '/api/client/api/newOrder/364/params');
+  assert.equal(orderUrl.searchParams.get('qty'), '1');
+  assert.equal(orderUrl.searchParams.get('playerId'), 'test');
+  assert.equal(orderUrl.searchParams.get('anyKey'), null);
+  assert.equal(orderUrl.searchParams.get('order_uuid'), '11111111-1111-4111-8111-111111111111');
+
+  const statusSpecs = buildStatusCheckRequestSpecs(meqdadProv, {
+    apiOrderId: 'ID_a37aaa06',
+    orderUuid: '11111111-1111-4111-8111-111111111111',
+  });
+  assert.equal(
+    statusSpecs[0].url,
+    'https://mhd-game.com/api/client/api/check?orders=%5B11111111-1111-4111-8111-111111111111%5D&uuid=1'
+  );
+  assert.equal(statusSpecs[1].url, 'https://mhd-game.com/api/client/api/check?orders=%5BID_a37aaa06%5D');
+
+  // Auto-detect when provider hosts under /api/client/api/profile
+  const originalFetch = globalThis.fetch;
+  try {
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const headers = new Headers(init?.headers || {});
+      if (url === 'https://mhd-game.com/api/client/api/profile' && headers.get('api-token') === 'meqdad-tok-1') {
+        return new Response(JSON.stringify({ balance: '125.50', email: 'meqdad@mhd-game.com' }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      return new Response(JSON.stringify({ message: 'Not Found' }), { status: 404 });
+    }) as typeof fetch;
+
+    const detected = await autoDetectAndFetchProviderProfile(meqdadProv);
+    assert.equal(detected.provider_type, 'meqdad');
+    assert.equal(detected.auth_config.api_base_root, 'https://mhd-game.com/api');
+    assert.equal(detected.profile.ok, true);
+    assert.equal(detected.profile.balance, 125.5);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('maps localized Ahminix/Technorex customer inputs cleanly to playerId and conditional anyKey', () => {
+  const ahminixProv = {
+    api_url: 'https://ahminix-shop.example',
+    api_token: 'ahm-tok-1',
+    provider_type: 'ahminix',
+    auth_type: 'api_token',
+    auth_config_json: '{}',
+  };
+
+  // Single localized field ("ادخل الايدي الاعب") -> playerId only, no anyKey sent
+  const singleSpec = buildCreateOrderRequestSpec(ahminixProv, {
+    orderCode: 'ORD-AHM-1',
+    orderUuid: '22222222-2222-4222-8222-222222222222',
+    productCode: '365',
+    productNameEn: 'UC 60',
+    quantity: 60,
+    inputs: { 'ادخل الايدي الاعب': '5544332211' },
+  });
+  const u1 = new URL(singleSpec.url);
+  assert.equal(u1.pathname, '/client/api/newOrder/365/params');
+  assert.equal(u1.searchParams.get('playerId'), '5544332211');
+  assert.equal(u1.searchParams.get('anyKey'), null);
+  assert.equal(u1.searchParams.get('ادخل الايدي الاعب'), null);
+
+  // Two localized fields -> playerId + anyKey
+  const dualSpec = buildCreateOrderRequestSpec(ahminixProv, {
+    orderCode: 'ORD-AHM-2',
+    orderUuid: '33333333-3333-4333-8333-333333333333',
+    productCode: '366',
+    productNameEn: 'Game Topup',
+    quantity: 1,
+    inputs: { 'User ID': 'player-99', Server: 'EU-1' },
+  });
+  const u2 = new URL(dualSpec.url);
+  assert.equal(u2.searchParams.get('playerId'), 'player-99');
+  assert.equal(u2.searchParams.get('anyKey'), 'EU-1');
+  assert.equal(u2.searchParams.get('Server'), null);
+});
+
+test('Ahminix & Technorex complete immediately on accept with nested replay_api extraction and handle 111/100/402 errors', async () => {
+  const userInsert = db
+    .prepare(
+      "INSERT INTO users (full_name, username, email, password_hash, role, balance_usd, is_active) VALUES ('Spec User', 'spec_user', 'spec@jozef.test', 'x', 'user', 100, 1)"
+    )
+    .run();
+  const userId = Number(userInsert.lastInsertRowid);
+
+  const catInsert = db
+    .prepare("INSERT INTO categories (slug, name_ar, name_en, is_active) VALUES ('spec-cat', 'اختبار', 'Spec Cat', 1)")
+    .run();
+  const catId = Number(catInsert.lastInsertRowid);
+
+  const ahmProvInsert = db
+    .prepare(
+      "INSERT INTO providers (name, api_url, api_token, provider_type, auth_type, auth_config_json, is_active) VALUES ('Ahminix Demo', 'https://ahminix-live.example', 'ahm-live-tok', 'ahminix', 'api_token', '{}', 1)"
+    )
+    .run();
+  const ahmProvId = Number(ahmProvInsert.lastInsertRowid);
+
+  const ahmProdInsert = db
+    .prepare(
+      `INSERT INTO products (category_id, name_ar, name_en, price_usd, cost_usd, provider_id, provider_product_code, is_active)
+       VALUES (?, 'UC 60', 'UC 60', 1.26, 1.0, ?, '364', 1)`
+    )
+    .run(catId, ahmProvId);
+  const ahmProdId = Number(ahmProdInsert.lastInsertRowid);
+
+  // 1. Immediate accept with nested replay_api: [{ replay: ["erg3eg"] }]
+  const ordIns = db
+    .prepare(
+      `INSERT INTO orders (order_code, order_uuid, user_id, product_id, product_name_ar, product_name_en, quantity, unit_price_usd, cost_price_usd, total_price_usd, customer_inputs_json, status, order_source, provider_id)
+       VALUES ('ORD-AHM-ACC', '44444444-4444-4444-8444-444444444444', ?, ?, 'UC 60', 'UC 60', 1, 1.26, 1.0, 1.26, '{"playerId":"test"}', 'pending', 'web', ?)`
+    )
+    .run(userId, ahmProdId, ahmProvId);
+  const ordId = Number(ordIns.lastInsertRowid);
+
+  const originalFetch = globalThis.fetch;
+  try {
+    globalThis.fetch = (async () =>
+      new Response(
+        JSON.stringify({
+          status: 'OK',
+          data: {
+            order_id: 'ID_9fffb0d849a45215',
+            status: 'accept',
+            price: '1.26048',
+            data: { playerId: 'test' },
+            replay_api: [{ replay: ['erg3eg'] }],
+          },
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } }
+      )) as typeof fetch;
+
+    await dispatchOrderToExternalProvider(ordId);
+    const doneRow = db.prepare('SELECT * FROM orders WHERE id = ?').get(ordId) as Record<string, any>;
+    assert.equal(doneRow.status, 'completed');
+    assert.equal(doneRow.api_order_id, 'ID_9fffb0d849a45215');
+    assert.equal(doneRow.provider_extracted_reply, 'erg3eg');
+    assert.equal(doneRow.replay_api, 'erg3eg');
+    assert.equal(doneRow.redeemed_code, 'erg3eg');
+    assert.ok(String(doneRow.provider_raw_response || '').includes('erg3eg'));
+
+    // 2. HTTP 402 Insufficient balance from Meqdad refunds user atomically with clear Arabic message
+    const meqProvInsert = db
+      .prepare(
+        "INSERT INTO providers (name, api_url, api_token, provider_type, auth_type, auth_config_json, is_active) VALUES ('Meqdad Demo', 'https://mhd-game.com/api', 'meq-tok', 'meqdad', 'api_token', '{}', 1)"
+      )
+      .run();
+    const meqProvId = Number(meqProvInsert.lastInsertRowid);
+
+    const meqProdInsert = db
+      .prepare(
+        `INSERT INTO products (category_id, name_ar, name_en, price_usd, cost_usd, provider_id, provider_product_code, is_active)
+         VALUES (?, 'UC 60 M', 'UC 60 M', 10.0, 8.0, ?, '364', 1)`
+      )
+      .run(catId, meqProvId);
+    const meqProdId = Number(meqProdInsert.lastInsertRowid);
+
+    db.prepare('UPDATE users SET balance_usd = 90 WHERE id = ?').run(userId);
+    const failIns = db
+      .prepare(
+        `INSERT INTO orders (order_code, order_uuid, user_id, product_id, product_name_ar, product_name_en, quantity, unit_price_usd, cost_price_usd, total_price_usd, customer_inputs_json, status, order_source, provider_id)
+         VALUES ('ORD-MEQ-402', '55555555-5555-4555-8555-555555555555', ?, ?, 'UC 60 M', 'UC 60 M', 1, 10, 8, 10, '{"playerId":"123"}', 'pending', 'web', ?)`
+      )
+      .run(userId, meqProdId, meqProvId);
+    const failOrdId = Number(failIns.lastInsertRowid);
+
+    globalThis.fetch = (async () =>
+      new Response(JSON.stringify({ ok: false, error: 'Insufficient balance' }), {
+        status: 402,
+        headers: { 'content-type': 'application/json' },
+      })) as typeof fetch;
+
+    await dispatchOrderToExternalProvider(failOrdId);
+    const failedRow = db.prepare('SELECT * FROM orders WHERE id = ?').get(failOrdId) as Record<string, any>;
+    assert.equal(failedRow.status, 'rejected');
+    assert.equal(failedRow.provider_error_code, '402');
+    assert.ok(String(failedRow.admin_note || '').includes('رصيد'));
+    const userAfterRefund = db.prepare('SELECT balance_usd FROM users WHERE id = ?').get(userId) as { balance_usd: number };
+    assert.equal(userAfterRefund.balance_usd, 100);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+
+  // 3. Verbatim error codes (100, 111) & rate-limit detection for code 111
+  assert.ok(translateProviderError('100', '', 'ahminix').includes('رصيد'));
+  assert.ok(translateProviderError('111', '', 'technorex').includes('دقيقة'));
+  assert.equal(
+    isRateLimitPayloadOrStatus(200, { status: 'ERROR', code: 111, message: 'Try again after 1 minute' }, ''),
+    true
+  );
+  assert.equal(
+    parseRetryAfterSeconds(null, { status: 'ERROR', code: 111, message: 'Try again after 1 minute' }),
+    60
+  );
+
+  // 4. Decimal qty_values support for specificPackage
+  const decProd = { qty_values_json: '["1.92", "2.88", "3.84"]', min_qty: 1, max_qty: 4, product_type: 'api' };
+  assert.equal(validateProductQuantity(decProd, 1.92, false).ok, true);
+  assert.equal(validateProductQuantity(decProd, 2.88, false).ok, true);
+  assert.equal(validateProductQuantity(decProd, 1.5, false).ok, false);
+});
+
 

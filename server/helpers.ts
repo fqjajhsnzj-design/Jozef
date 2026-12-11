@@ -4,9 +4,9 @@ import path from 'node:path';
 import { db } from './db.ts';
 import { getR2Config, isR2S3Configured, uploadObjectToR2 } from './r2.ts';
 import {
-  CanonicalOrderStatus,
-  CanonicalProviderType,
-  ProviderAuthTypeValue,
+  type CanonicalOrderStatus,
+  type CanonicalProviderType,
+  type ProviderAuthTypeValue,
   ProviderRateLimitController,
   ProviderRateLimitError,
   SUPPORTED_PROVIDER_AUTH_TYPES_LIST,
@@ -27,12 +27,14 @@ import {
   extractRawStatusValue,
   getCachedProviderCatalog,
   isProviderRateLimitError,
+  isRateLimitPayloadOrStatus,
   normalizeCanonicalProviderType,
   normalizeProviderStatus,
   parseProviderProtocolConfig,
   parseRawProviderBody,
   resolveCatalogProtocolMode,
   resolveClientApiBaseRoot,
+  resolveClientApiEndpointRoot,
   serializeRawProviderResponse,
   setCachedProviderCatalog,
   sharedProviderRateLimiter,
@@ -687,46 +689,37 @@ export function maybeUpgradeUserVipTier(userId: number): void {
   }
 }
 
+const CLIENT_API_STANDARD_ERROR_CODES: Record<string, { ar: string; en: string }> = {
+  // General API Error Codes (Ahminix / Meqdad / Technorex)
+  '120': { ar: 'رمز API Token مطلوب لإتمام الطلب', en: 'Api Token is required!' },
+  '121': { ar: 'رمز API Token غير صالح', en: 'Token error' },
+  '122': { ar: 'غير مسموح باستخدام الـ API لهذا الحساب لدى المزود', en: 'Not allowed to use API' },
+  '123': { ar: 'عنوان الـ IP غير مصرح له بالوصول إلى واجهة المزود', en: 'IP not allowed' },
+  '130': { ar: 'موقع المزود في وضع الصيانة حالياً', en: 'The site is under maintenance' },
+  // Order Error Codes (Ahminix / Meqdad / Technorex)
+  '100': { ar: 'رصيد حسابك لدى المزود غير كافٍ لإتمام الطلب', en: 'Insufficient balance' },
+  '105': { ar: 'الكمية المطلوبة غير متوفرة حالياً', en: 'Quantity not available' },
+  '106': { ar: 'الكمية غير مسموح بها لهذا المنتج', en: 'Quantity not allowed' },
+  '107': { ar: 'معرف اللاعب (Player ID) محظور لدى المزود', en: 'Player ID blocked' },
+  '108': { ar: 'المصادقة الثنائية (2FA) مطلوبة لحسابك لدى المزود', en: '2FA required' },
+  '109': { ar: 'المنتج محذوف أو غير موجود لدى المزود', en: 'Product deleted or not found' },
+  '110': { ar: 'المنتج غير متاح حالياً لدى المزود', en: 'Product not available now' },
+  '111': { ar: 'يرجى المحاولة مرة أخرى بعد دقيقة واحدة', en: 'Try again after 1 minute' },
+  '112': { ar: 'الكمية المطلوبة أصغر من الحد الأدنى المسموح به', en: 'Quantity too small' },
+  '113': { ar: 'الكمية المطلوبة أكبر من الحد الأقصى المسموح به', en: 'Quantity too large' },
+  '114': { ar: 'خطأ غير معروف في تنفيذ الطلب لدى المزود', en: 'Unknown error' },
+  '500': { ar: 'خطأ داخلي في خادم المزود الخارجي', en: 'Unknown error' },
+  // Meqdad HTTP API Error Codes
+  '402': { ar: 'رصيد حسابك لدى المزود غير كافٍ لإتمام الطلب', en: 'Insufficient balance' },
+  '429': { ar: 'طلب مكرر لنفس المنتج ومعرف اللاعب خلال 60 ثانية، يرجى الانتظار دقيقة', en: 'Duplicate order: same product and playerId within 60 seconds' },
+};
+
 export const ZEIN_ERROR_CODES: Record<string, { ar: string; en: string }> = {
-  '100': { ar: 'طلب غير صالح أو نقص في المعاملات المطلوبة', en: 'Invalid request or missing parameters' },
-  '105': { ar: 'رصيد حسابك لدى المزوّد غير كافٍ لإتمام الطلب', en: 'Insufficient provider balance' },
-  '106': { ar: 'المنتج غير موجود أو غير متاح حالياً لدى المزوّد', en: 'Product not found or unavailable' },
-  '107': { ar: 'الكمية المطلوبة غير مسموحة لهذا المنتج (خارج الحدود المسموحة)', en: 'Quantity out of allowed bounds' },
-  '108': { ar: 'معرف اللاعب / الحساب (playerId) غير صالح أو مطلوب', en: 'Invalid or missing playerId' },
-  '109': { ar: 'تكرار الطلب: تم إرسال نفس الطلب مؤخراً (طلب مكرر)', en: 'Duplicate order detected' },
-  '110': { ar: 'رمز order_uuid مكرر أو مستخدم مسبقاً', en: 'Duplicate order_uuid' },
-  '111': { ar: 'رمز API Token الخاص بالمزود غير صالح', en: 'Invalid API token' },
-  '112': { ar: 'حساب المزود محظور أو غير مفعّل', en: 'Provider account disabled or suspended' },
-  '113': { ar: 'عنوان IP غير مصرح به لدى المزود', en: 'Unauthorized IP address' },
-  '114': { ar: 'تم تجاوز حد الطلبات المسموح به (Rate Limit)', en: 'Rate limit exceeded' },
-  '120': { ar: 'الخدمة متوقفة مؤقتاً للصيانة لدى المزوّد', en: 'Service temporarily under maintenance' },
-  '121': { ar: 'حقل إضافي مطلوب غير مكتمل أو غير صحيح', en: 'Missing or invalid required parameter' },
-  '122': { ar: 'السعر تغيّر أو غير متطابق لدى المزود', en: 'Price mismatch at provider' },
-  '123': { ar: 'المخزون نفد مؤقتاً لهذا المنتج لدى المزود', en: 'Out of stock at provider' },
-  '130': { ar: 'تجاوز المهلة الزمنية للرد من المزود', en: 'Provider timeout' },
-  '500': { ar: 'خطأ داخلي في خادم المزوّد الخارجي', en: 'External provider internal server error' },
+  ...CLIENT_API_STANDARD_ERROR_CODES,
 };
 
 export const ALFAORE_ERROR_CODES: Record<string, { ar: string; en: string }> = {
-  // General API Error Codes
-  '120': { ar: 'رمز API Token مطلوب لإتمام الطلب', en: 'API token is required' },
-  '121': { ar: 'رمز API Token غير صالح', en: 'API token invalid' },
-  '122': { ar: 'غير مسموح باستخدام الـ API لهذا الحساب لدى المزود', en: 'API is not allowed for this account' },
-  '123': { ar: 'عنوان الـ IP غير مصرح له بالوصول إلى واجهة المزود', en: 'Unauthorized IP address' },
-  '130': { ar: 'موقع المزود في وضع الصيانة حالياً', en: 'Provider site in maintenance mode' },
-  // Order Error Codes
-  '100': { ar: 'رصيد حسابك لدى مزوّد Alfaore غير كافٍ لإتمام الطلب', en: 'Insufficient provider balance' },
-  '105': { ar: 'الكمية المطلوبة غير متوفرة حالياً', en: 'Requested quantity unavailable' },
-  '106': { ar: 'الكمية غير مسموح بها لهذا المنتج', en: 'Quantity not allowed' },
-  '107': { ar: 'معرف اللاعب (Player ID) محظور لدى المزود', en: 'Player ID is blocked' },
-  '108': { ar: 'المصادقة الثنائية (2FA) مطلوبة لحسابك لدى المزود', en: '2FA authentication required' },
-  '109': { ar: 'المنتج محذوف أو غير موجود لدى المزود', en: 'Product deleted or missing' },
-  '110': { ar: 'المنتج غير متاح حالياً لدى المزود', en: 'Product currently unavailable' },
-  '111': { ar: 'يرجى المحاولة مرة أخرى بعد دقيقة واحدة', en: 'Please try again after 1 minute' },
-  '112': { ar: 'الكمية المطلوبة أصغر من الحد الأدنى المسموح به', en: 'Quantity too small' },
-  '113': { ar: 'الكمية المطلوبة أكبر من الحد الأقصى المسموح به', en: 'Quantity too large' },
-  '114': { ar: 'خطأ غير معروف في تنفيذ الطلب لدى المزود', en: 'Unknown order error' },
-  '500': { ar: 'خطأ داخلي غير معروف في خادم المزوّد الخارجي', en: 'Unknown external server error' },
+  ...CLIENT_API_STANDARD_ERROR_CODES,
 };
 
 export type { CanonicalProviderType };
@@ -1176,16 +1169,26 @@ export async function dispatchOrderToExternalProvider(orderId: number): Promise<
         ? (parsed as Record<string, any>)
         : {};
     const inner = rawObj.data && typeof rawObj.data === 'object' && !Array.isArray(rawObj.data) ? rawObj.data : rawObj;
-    const extOrderId = extractExternalOrderIdFromResponse(parsed, ord.order_code);
+    const realExtOrderId = extractExternalOrderIdFromResponse(parsed);
+    const extOrderId = realExtOrderId || `PRV-${ord.order_code}`;
     const rawStatusStr = extractRawStatusValue(inner) || extractRawStatusValue(rawObj);
     const statusNorm = normalizeProviderStatus(rawStatusStr);
     const topStatusUpper = String(rawObj.status || '').trim().toUpperCase();
-    const errCode = String(rawObj.code ?? inner.code ?? rawObj.error_code ?? '').trim().slice(0, 32);
+    const errCode = String(
+      rawObj.code ?? inner.code ?? rawObj.error_code ?? (!res.ok && res.status >= 400 ? res.status : '')
+    )
+      .trim()
+      .slice(0, 32);
+
+    const hasKnownErrorCode =
+      Boolean(errCode && CLIENT_API_STANDARD_ERROR_CODES[errCode]) && topStatusUpper !== 'OK';
 
     const isRejectedByProvider =
       topStatusUpper === 'ERROR' ||
       rawObj.ok === false ||
-      Boolean(rawObj.error && !extOrderId) ||
+      rawObj.success === false ||
+      Boolean(rawObj.error && !realExtOrderId) ||
+      hasKnownErrorCode ||
       statusNorm.canonical === 'cancelled' ||
       statusNorm.canonical === 'refunded' ||
       statusNorm.canonical === 'failed' ||
@@ -1238,7 +1241,13 @@ export async function dispatchOrderToExternalProvider(orderId: number): Promise<
       return;
     }
 
-    const nextStatus = statusNorm.canonical === 'completed' ? 'completed' : 'processing';
+    const ptypeNorm = normalizeProviderType(prov.provider_type);
+    const isCompletedOnAccept =
+      statusNorm.legacy === 'accept' &&
+      (ptypeNorm === 'ahminix' ||
+        ptypeNorm === 'technorex' ||
+        (ptypeNorm === 'meqdad' && Boolean(extractedReply)));
+    const nextStatus = statusNorm.canonical === 'completed' || isCompletedOnAccept ? 'completed' : 'processing';
     const providerStatusVal = statusNorm.legacy || (nextStatus === 'completed' ? 'done' : 'accept');
     const normalizedStatusVal =
       statusNorm.canonical || (nextStatus === 'completed' ? 'completed' : 'processing');
@@ -1444,7 +1453,11 @@ export function applyExternalProviderOrderPayload(
   }
 
   const ptypeNorm = normalizeProviderType(prov.provider_type);
-  const isCompletedOnAccept = (ptypeNorm === 'ahminix' || ptypeNorm === 'technorex') && statusNorm.legacy === 'accept';
+  const isCompletedOnAccept =
+    statusNorm.legacy === 'accept' &&
+    (ptypeNorm === 'ahminix' ||
+      ptypeNorm === 'technorex' ||
+      (ptypeNorm === 'meqdad' && Boolean(extractedReply)));
   if (statusNorm.canonical === 'completed' || isCompletedOnAccept) {
     const createdMs = Date.parse(`${ord.created_at.replace(' ', 'T')}Z`);
     const elapsedSec =
@@ -2222,16 +2235,7 @@ export async function fetchExternalProviderCatalog(
             ? String((payload as Record<string, unknown>).status || '').trim().toUpperCase()
             : '';
 
-        if (
-          res.status === 429 ||
-          (statusUpper === 'ERROR' &&
-            payload &&
-            typeof payload === 'object' &&
-            !Array.isArray(payload) &&
-            (String((payload as Record<string, unknown>).code ?? '') === '429' ||
-              String((payload as Record<string, unknown>).code ?? '') === '114' ||
-              /too many requests|rate limit|حظر مؤقت|طلبات كثيرة/i.test(rawText)))
-        ) {
+        if (isRateLimitPayloadOrStatus(res.status, payload, rawText)) {
           return {
             httpStatus: res.status || 429,
             retryAfterHeader: res.headers.get('retry-after'),
@@ -2240,13 +2244,24 @@ export async function fetchExternalProviderCatalog(
           };
         }
 
-        if (!res.ok || !payload || typeof payload === 'string' || statusUpper === 'ERROR') {
-          const obj =
-            payload && typeof payload === 'object' && !Array.isArray(payload)
-              ? (payload as Record<string, unknown>)
-              : {};
-          const errCode = obj.code ?? obj.error_code ?? '';
-          const rawMsg = String(obj.message || obj.error || (typeof payload === 'string' ? payload.slice(0, 160) : '') || '');
+        const obj =
+          payload && typeof payload === 'object' && !Array.isArray(payload)
+            ? (payload as Record<string, unknown>)
+            : null;
+        const objErrCode = obj ? String(obj.code ?? obj.error_code ?? '').trim() : '';
+        const hasPayloadError = Boolean(
+          obj &&
+            (statusUpper === 'ERROR' ||
+              obj.ok === false ||
+              obj.success === false ||
+              obj.error ||
+              (objErrCode && CLIENT_API_STANDARD_ERROR_CODES[objErrCode] && statusUpper !== 'OK'))
+        );
+
+        if (!res.ok || !payload || typeof payload === 'string' || hasPayloadError) {
+          const safeObj = obj || {};
+          const errCode = safeObj.code ?? safeObj.error_code ?? (!res.ok ? res.status : '');
+          const rawMsg = String(safeObj.message || safeObj.error || (typeof payload === 'string' ? payload.slice(0, 160) : '') || '');
           const translated = translateProviderError(errCode, rawMsg, prov.provider_type);
           throw new Error(translated || `تعذر جلب المنتجات من المزود ${prov.name} (HTTP ${res.status})`);
         }
@@ -2467,16 +2482,7 @@ export async function fetchExternalProviderContent(
           ? String((payload as Record<string, unknown>).status || '').trim().toUpperCase()
           : '';
 
-      if (
-        res.status === 429 ||
-        (statusUpper === 'ERROR' &&
-          payload &&
-          typeof payload === 'object' &&
-          !Array.isArray(payload) &&
-          (String((payload as Record<string, unknown>).code ?? '') === '429' ||
-            String((payload as Record<string, unknown>).code ?? '') === '114' ||
-            /too many requests|rate limit|حظر مؤقت|طلبات كثيرة/i.test(rawText)))
-      ) {
+      if (isRateLimitPayloadOrStatus(res.status, payload, rawText)) {
         return {
           httpStatus: res.status || 429,
           retryAfterHeader: res.headers.get('retry-after'),
@@ -2485,11 +2491,22 @@ export async function fetchExternalProviderContent(
         };
       }
 
-      if (!res.ok || !payload || typeof payload === 'string' || statusUpper === 'ERROR') {
-        const errorObj =
-          payload && !Array.isArray(payload) && typeof payload === 'object'
-            ? (payload as Record<string, unknown>)
-            : {};
+      const obj =
+        payload && !Array.isArray(payload) && typeof payload === 'object'
+          ? (payload as Record<string, unknown>)
+          : null;
+      const objErrCode = obj ? String(obj.code ?? obj.error_code ?? '').trim() : '';
+      const hasPayloadError = Boolean(
+        obj &&
+          (statusUpper === 'ERROR' ||
+            obj.ok === false ||
+            obj.success === false ||
+            obj.error ||
+            (objErrCode && CLIENT_API_STANDARD_ERROR_CODES[objErrCode] && statusUpper !== 'OK'))
+      );
+
+      if (!res.ok || !payload || typeof payload === 'string' || hasPayloadError) {
+        const errorObj = obj || {};
         return {
           httpStatus: res.status,
           retryAfterHeader: res.headers.get('retry-after'),

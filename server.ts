@@ -1404,7 +1404,7 @@ app.post('/api/orders', requireAuth, async (req: AuthedRequest, res: Response) =
   }
 
   const productId = Number(req.body?.product_id || 0);
-  const quantity = Math.floor(Number(req.body?.quantity || 0));
+  const quantity = Number(req.body?.quantity || 0);
   const customerInputs =
     req.body?.customer_inputs && typeof req.body.customer_inputs === 'object'
       ? (req.body.customer_inputs as Record<string, unknown>)
@@ -1441,6 +1441,11 @@ app.post('/api/orders', requireAuth, async (req: AuthedRequest, res: Response) =
 
   if (Number(product.is_available ?? 1) !== 1) {
     res.status(400).json({ error: 'عذراً، هذا المنتج غير متوفر للشراء حالياً' });
+    return;
+  }
+
+  if (product.product_type === 'stock' && (!Number.isInteger(quantity) || quantity < 1)) {
+    res.status(400).json({ error: 'منتجات المخزون التلقائي تتطلب كمية صحيحة بدون كسور' });
     return;
   }
 

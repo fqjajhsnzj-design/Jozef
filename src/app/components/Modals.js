@@ -422,13 +422,26 @@ export function renderModal() {
             className: 'text-xs mt-0.5',
             text: `${isAr ? order.product_name_ar : order.product_name_en} × ${order.quantity} · ${formatMoney(order.total_price_usd, currency, rates)}`,
           }),
-          order.redeemed_code
-            ? el('p', {
-                dir: 'ltr',
-                className: 'text-xs font-mono-num font-bold mt-1.5 text-emerald-700 dark:text-emerald-300',
-                text: order.redeemed_code,
-              })
-            : null,
+          (() => {
+            const receiptReply = String(
+              order.provider_extracted_reply ||
+                order.replay_api ||
+                order.redeemed_code ||
+                (isRejected ? order.admin_note : '') ||
+                ''
+            ).trim();
+            return receiptReply
+              ? el('p', {
+                  dir: 'ltr',
+                  className: `text-xs font-mono-num font-bold mt-1.5 whitespace-pre-wrap break-words ${
+                    isRejected
+                      ? 'text-rose-700 dark:text-rose-300'
+                      : 'text-emerald-700 dark:text-emerald-300'
+                  }`,
+                  text: receiptReply,
+                })
+              : null;
+          })(),
           (() => {
             const dur = getOrderDurationInfo(order, lang);
             return el('p', {
@@ -940,29 +953,12 @@ export function renderModal() {
 
     const formatProvTypeLabel = (pt) => {
       const n = String(pt || 'meqdad').trim().toLowerCase();
-      if (n === 'auto' || n === 'auto_detect') return isAr ? 'كشف تلقائي' : 'Auto-Detect';
-      if (n === 'technorex' || n === 'alfaore_store') return isAr ? 'تيكنوريكس' : 'Technorex';
-      if (n === 'ahminix' || n === 'zein_store') return 'ahminix';
-      if (n === 'smm' || n === 'smm_v2' || n === 'smm_panel') return 'SMM Panel v2';
-      if (n === 'custom_rest' || n === 'generic' || n === 'rest') return isAr ? 'REST مخصص' : 'Custom REST';
+      if (n === 'technorex' || n === 'alfaore_store') return isAr ? 'تيكنو ريكس' : 'Technorex';
+      if (n === 'ahminix' || n === 'zein_store') return isAr ? 'أحمينكس' : 'Ahminix';
       return isAr ? 'مقداد' : 'Meqdad';
     };
 
     const selectedProviderObj = providers.find((p) => String(p.id) === String(d.providerId)) || null;
-    const parseProvCfgSafe = (raw) => {
-      if (!raw) return {};
-      if (typeof raw === 'object' && !Array.isArray(raw)) return raw;
-      try {
-        const parsed = JSON.parse(String(raw));
-        return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
-      } catch {
-        return {};
-      }
-    };
-    const selectedProvCfg = selectedProviderObj ? parseProvCfgSafe(selectedProviderObj.auth_config_json) : {};
-    const selectedProvNorm = String(selectedProviderObj?.provider_type || 'meqdad').trim().toLowerCase();
-    const selectedProvRpm = Number(selectedProvCfg.rate_limit_rpm || (selectedProvNorm === 'smm' ? 40 : 30));
-    const selectedProvDelay = Number(selectedProvCfg.min_delay_ms ?? (selectedProvNorm === 'smm' ? 500 : 750));
 
     const providerSelect = el(
       'select',
@@ -1012,7 +1008,7 @@ export function renderModal() {
       ...providers.map((pr) =>
         el('option', {
           value: String(pr.id),
-          text: `${pr.name} [${formatProvTypeLabel(pr.provider_type)}] (${pr.api_url})`,
+          text: `${pr.name} — ${formatProvTypeLabel(pr.provider_type)}`,
           selected: String(d.providerId) === String(pr.id),
         })
       )
@@ -1867,16 +1863,15 @@ export function renderModal() {
                       className:
                         'px-2 py-0.5 rounded-full bg-sky-100 dark:bg-sky-950/60 text-[#0284C7] dark:text-sky-300 font-bold',
                       text: isAr
-                        ? `التوثيق: ${formatProvTypeLabel(selectedProviderObj.provider_type)} (${selectedProviderObj.auth_type || 'api_token'})`
-                        : `Protocol: ${formatProvTypeLabel(selectedProviderObj.provider_type)} (${selectedProviderObj.auth_type || 'api_token'})`,
+                        ? `المبرمج: ${formatProvTypeLabel(selectedProviderObj.provider_type)}`
+                        : `Programmer: ${formatProvTypeLabel(selectedProviderObj.provider_type)}`,
                     }),
                     el('span', {
-                      dir: 'ltr',
                       className:
-                        'px-2 py-0.5 rounded-full bg-emerald-100/80 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300 font-mono-num font-bold',
+                        'px-2 py-0.5 rounded-full bg-emerald-100/80 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300 font-bold',
                       text: isAr
-                        ? `حماية السحب: ${selectedProvRpm} طلب/دقيقة · ${selectedProvDelay}ms`
-                        : `Rate Guard: ${selectedProvRpm} rpm · ${selectedProvDelay}ms`,
+                        ? 'حماية السحب التلقائي ومنع الحظر مفعّلة 🛡️'
+                        : 'Auto Pull Protection Enabled 🛡️',
                     })
                   )
                 : null
@@ -2168,7 +2163,7 @@ export function renderModal() {
       ...providers.map((pr) =>
         el('option', {
           value: String(pr.id),
-          text: `${pr.name} (${pr.api_url})`,
+          text: pr.name,
           selected: String(d.providerId) === String(pr.id),
         })
       )

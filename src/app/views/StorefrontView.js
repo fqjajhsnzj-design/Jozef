@@ -1496,18 +1496,20 @@ export function renderProductOrderView() {
 
   const unitPriceUsd = Number(product.effective_price_usd ?? product.price_usd ?? 0);
 
-  // Parse Zein Store qty_values_json configuration:
-  // 'null' -> fixed package (qty=1), array -> discrete allowed quantities, {min,max} -> range
+  // Parse qty_values_json configuration:
+  // 'null' -> fixed package (qty=1), array -> discrete allowed quantities (including decimals), {min,max} -> range
   const SAFE_MAX_INT_QTY = 1000000000000;
-  const clampQtyBound = (raw, fallback, minFloor = 1) => {
+  const clampQtyBound = (raw, fallback, minFloor = 1, allowDecimal = false) => {
     const n = Number(raw);
     if (!Number.isFinite(n) || n <= 0) {
-      return Math.min(SAFE_MAX_INT_QTY, Math.max(minFloor, Math.floor(fallback)));
+      const fb = Number(fallback);
+      return Math.min(SAFE_MAX_INT_QTY, Math.max(minFloor, allowDecimal ? fb : Math.floor(fb)));
     }
-    return Math.min(SAFE_MAX_INT_QTY, Math.max(minFloor, Math.floor(n)));
+    return Math.min(SAFE_MAX_INT_QTY, Math.max(minFloor, allowDecimal ? n : Math.floor(n)));
   };
   let qtyMode = 'range';
   let discreteQtyValues = [];
+  let hasDecimalRange = false;
   let rangeMin = clampQtyBound(product.min_qty, 1, 1);
   let rangeMax = clampQtyBound(product.max_qty, Math.max(rangeMin, 100), rangeMin);
   const rawQvStr = String(product.qty_values_json ?? '').trim();
@@ -1524,7 +1526,7 @@ export function renderProductOrderView() {
         rangeMax = 1;
       } else if (Array.isArray(parsedQv)) {
         const nums = parsedQv
-          .map((v) => Math.floor(Number(v)))
+          .map((v) => Number(v))
           .filter((n) => Number.isFinite(n) && n > 0 && n <= SAFE_MAX_INT_QTY);
         if (nums.length > 0) {
           qtyMode = 'discrete';
@@ -1533,8 +1535,13 @@ export function renderProductOrderView() {
           rangeMax = discreteQtyValues[discreteQtyValues.length - 1];
         }
       } else if (parsedQv && typeof parsedQv === 'object') {
-        const pMin = clampQtyBound(parsedQv.min ?? parsedQv.min_qty, rangeMin, 1);
-        const pMax = clampQtyBound(parsedQv.max ?? parsedQv.max_qty, Math.max(pMin, rangeMax), pMin);
+        const rawMin = Number(parsedQv.min ?? parsedQv.min_qty ?? rangeMin);
+        const rawMax = Number(parsedQv.max ?? parsedQv.max_qty ?? rangeMax);
+        hasDecimalRange =
+          (Number.isFinite(rawMin) && !Number.isInteger(rawMin)) ||
+          (Number.isFinite(rawMax) && !Number.isInteger(rawMax));
+        const pMin = clampQtyBound(rawMin, rangeMin, hasDecimalRange ? 0.01 : 1, hasDecimalRange);
+        const pMax = clampQtyBound(rawMax, Math.max(pMin, rangeMax), pMin, hasDecimalRange);
         rangeMin = pMin;
         rangeMax = pMax;
       }
@@ -1560,12 +1567,16 @@ export function renderProductOrderView() {
     type: 'number',
     min: rangeMin,
     max: rangeMax,
+    step: hasDecimalRange ? 'any' : '1',
     value: quantity,
     disabled: !available || qtyMode !== 'range',
     className:
       'w-24 text-center rounded-xl border border-sky-200 dark:border-slate-700 bg-white dark:bg-[#0B0F17] py-2 text-sm font-bold font-mono-num text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-[#0EA5E9] disabled:opacity-50',
     onInput: (e) => {
-      const val = Math.floor(Number(e.target.value) || rangeMin);
+      const parsedVal = Number(e.target.value);
+      const val = hasDecimalRange
+        ? (Number.isFinite(parsedVal) && parsedVal > 0 ? parsedVal : rangeMin)
+        : Math.floor(parsedVal || rangeMin);
       quantity = Math.max(rangeMin, Math.min(rangeMax, val));
       updateTotal();
     },
