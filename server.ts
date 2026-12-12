@@ -85,9 +85,11 @@ import {
   parseDecimal,
   recordSamVerifyDiagnostic,
   resolveSamCredentials,
+  resolveSamProvider,
   roundDecimal,
   sanitizeDepositMethodForAdmin,
   sanitizeDepositMethodForClient,
+  testSamWalletConnection,
   toSamDiagnosticError,
   verifySamInvoice,
 } from './server/samApi.ts';
@@ -3665,8 +3667,15 @@ app.patch('/api/admin/orders/:id', requireAdmin, (req: Request, res: Response) =
       );
     }
 
+    const isFinalStatus = newStatus === 'completed' || newStatus === 'rejected';
+    const isFinalizingOpenOrder =
+      (order.status === 'pending' || order.status === 'processing') && isFinalStatus;
     let responseTimeSec = Number(req.body?.response_time_sec ?? order.response_time_sec ?? 0);
-    if (newStatus === 'completed' && (!Number.isFinite(responseTimeSec) || responseTimeSec <= 0)) {
+    if (
+      isFinalStatus &&
+      req.body?.response_time_sec === undefined &&
+      (isFinalizingOpenOrder || !Number.isFinite(responseTimeSec) || responseTimeSec <= 0)
+    ) {
       const createdMs = Date.parse(`${order.created_at.replace(' ', 'T')}Z`);
       responseTimeSec = Number.isFinite(createdMs)
         ? Math.max(1, Math.round((Date.now() - createdMs) / 1000))
@@ -3684,7 +3693,7 @@ app.patch('/api/admin/orders/:id', requireAdmin, (req: Request, res: Response) =
     db.prepare(
       `UPDATE orders
        SET status = ?, admin_note = ?, redeemed_code = ?, bonus_text = ?, api_order_id = ?, response_time_sec = ?,
-           completed_at = CASE WHEN ? = 'completed' THEN COALESCE(completed_at, datetime('now')) ELSE completed_at END
+           completed_at = CASE WHEN ? IN ('completed', 'rejected') THEN COALESCE(completed_at, datetime('now')) ELSE NULL END
        WHERE id = ?`
     ).run(
       newStatus,
@@ -3923,13 +3932,25 @@ app.patch('/api/admin/disputes/:id', requireAdmin, (req: Request, res: Response)
     }
 
     if (newStatus === 'accepted' && refundOrder) {
-      const ord = db.prepare('SELECT id, total_price_usd, status FROM orders WHERE id = ?').get(disp.order_id) as
-        | { id: number; total_price_usd: number; status: string }
+      const ord = db.prepare('SELECT id, total_price_usd, status, created_at, response_time_sec FROM orders WHERE id = ?').get(disp.order_id) as
+        | { id: number; total_price_usd: number; status: string; created_at?: string; response_time_sec?: number }
         | undefined;
       if (ord && ord.status !== 'rejected') {
-        db.prepare('UPDATE orders SET status = ?, admin_note = ? WHERE id = ?').run(
+        const createdMs = Date.parse(`${String(ord.created_at || '').replace(' ', 'T')}Z`);
+        const elapsedSec = Number.isFinite(createdMs)
+          ? Math.max(1, Math.round((Date.now() - createdMs) / 1000))
+          : Math.max(1, Number(ord.response_time_sec || 1));
+        db.prepare(
+          `UPDATE orders
+           SET status = ?,
+               admin_note = ?,
+               response_time_sec = CASE WHEN response_time_sec <= 0 THEN ? ELSE response_time_sec END,
+               completed_at = COALESCE(completed_at, datetime('now'))
+           WHERE id = ?`
+        ).run(
           'rejected',
           adminReply || 'تم قبول الاعتراض واسترجاع الرصيد',
+          elapsedSec,
           ord.id
         );
         creditUserWalletWithDebtSettlement(disp.user_id, ord.total_price_usd);
@@ -4990,14 +5011,131 @@ app.patch('/api/admin/auto-deposit-sandbox/config', requireAdminPermission('fina
   }
 });
 
+async function executeSandboxSamTest(body: Record<string, unknown>) {
+  const requestedMethodId = body?.method_id !== undefined ? Number(body.method_id) : 0;
+  const requestedPreset = typeof body?.provider_preset === 'string' ? body.provider_preset.trim().toLowerCase() : '';
+  let row: Record<string, unknown> | undefined =
+    requestedMethodId > 0
+      ? (db.prepare('SELECT * FROM payment_methods WHERE id = ?').get(requestedMethodId) as
+          | Record<string, unknown>
+          | undefined)
+      : undefined;
+  if (!row && requestedPreset) {
+    const allAuto = db
+      .prepare("SELECT * FROM payment_methods WHERE deposit_type = 'automatic' ORDER BY is_active DESC, sort_order ASC, id ASC")
+      .all() as Record<string, unknown>[];
+    row = allAuto.find((m) => resolveSamProvider(m) === resolveSamProvider({ sam_provider: requestedPreset }));
+  }
+
+  const resolved = resolveSamCredentials({
+    methodRow: row,
+    settings: getSettingsMap(),
+    env: process.env as Record<string, string | undefined>,
+  });
+  const token = String(body?.sam_api_token || '').trim() || resolved.token;
+  const identifier = String(body?.sam_wallet_id || '').trim() || resolved.walletId;
+  const provider = body?.sam_provider
+    ? resolveSamProvider({ ...(row || {}), sam_provider: body.sam_provider, sam_wallet_id: identifier })
+    : requestedPreset && !row
+      ? resolveSamProvider({ sam_provider: requestedPreset, sam_wallet_id: identifier })
+      : resolveSamProvider({ ...(row || {}), sam_wallet_id: identifier });
+  const preferredCurrency = String(
+    body?.currency_code ?? row?.currency_code ?? (provider === 'syriatel' ? 'SYP' : 'USD')
+  )
+    .trim()
+    .toUpperCase();
+
+  if (!token) {
+    return {
+      status: 401,
+      payload: {
+        ok: false,
+        mode: 'live_sam',
+        provider,
+        identifier,
+        method_id: Number(row?.id || 0) || null,
+        method_name: String(row?.name_ar || row?.name_en || provider),
+        error: '401 MISSING_API_KEY: المفتاح مفقود أو غير صالح — أدخل Sam API Token أو احفظه في إعدادات وسيلة الإيداع',
+        sam_status: 401,
+        sam_code: 'MISSING_API_KEY',
+        sam_message: 'المفتاح مفقود أو غير صالح',
+        diagnostic_error: {
+          status: 401,
+          code: 'MISSING_API_KEY',
+          message: 'المفتاح مفقود أو غير صالح — أدخل Sam API Token أو احفظه في إعدادات وسيلة الإيداع',
+          upstream_message: '',
+          endpoint: `/v1/wallets/${provider}/${encodeURIComponent(identifier || '')}/balance`,
+        },
+      },
+    };
+  }
+  if (!identifier) {
+    return {
+      status: 400,
+      payload: {
+        ok: false,
+        mode: 'live_sam',
+        provider,
+        identifier: '',
+        method_id: Number(row?.id || 0) || null,
+        method_name: String(row?.name_ar || row?.name_en || provider),
+        error: '400 INVALID_IDENTIFIER: يرجى اختيار المحفظة أو إدخال معرف المحفظة للاختبار',
+        sam_status: 400,
+        sam_code: 'INVALID_IDENTIFIER',
+        sam_message: 'يرجى اختيار المحفظة أو إدخال معرف المحفظة للاختبار',
+        diagnostic_error: {
+          status: 400,
+          code: 'INVALID_IDENTIFIER',
+          message: 'يرجى اختيار المحفظة أو إدخال معرف المحفظة للاختبار',
+          upstream_message: '',
+          endpoint: `/v1/wallets/${provider}//balance`,
+        },
+      },
+    };
+  }
+
+  const report = await testSamWalletConnection({
+    token,
+    provider,
+    identifier,
+    preferredCurrency,
+    transactionRef: body?.transactionRef !== undefined ? String(body.transactionRef) : undefined,
+    expectedAmount: body?.amount as number | string | undefined,
+    feePercent: (body?.fee_percent as number | string | undefined) ?? (row?.fee_percent as number | string | undefined) ?? 0,
+  });
+  return {
+    status: 200,
+    payload: {
+      mode: 'live_sam',
+      method_id: Number(row?.id || 0) || null,
+      method_name: String(row?.name_ar || row?.name_en || provider),
+      ...report,
+    },
+  };
+}
+
+app.post(
+  '/api/admin/auto-deposit-sandbox/sam-test',
+  requireAdminPermission('finance'),
+  async (req: Request, res: Response) => {
+    try {
+      const out = await executeSandboxSamTest((req.body || {}) as Record<string, unknown>);
+      res.status(out.status).json(out.payload);
+    } catch (err) {
+      res.status(400).json({ ok: false, error: (err as Error)?.message || 'تعذر تنفيذ اختبار Sam API للمحفظة المختارة' });
+    }
+  }
+);
+
 app.post(
   '/api/admin/auto-deposit-sandbox/run-suite',
   requireAdminPermission('finance'),
   async (req: AuthedRequest, res: Response) => {
     try {
-      const targetUserId = Number(req.body?.target_user_id || req.user!.id);
-      const methodId = req.body?.method_id !== undefined ? Number(req.body.method_id) : undefined;
-      const providerPreset = typeof req.body?.provider_preset === 'string' ? req.body.provider_preset : undefined;
+      const body = (req.body || {}) as Record<string, unknown>;
+      const targetUserId = Number(body.target_user_id || req.user!.id);
+      const methodId = body.method_id !== undefined ? Number(body.method_id) : undefined;
+      const providerPreset = typeof body.provider_preset === 'string' ? body.provider_preset : undefined;
 
       const report = await runAutoDepositTestSuite({
         triggeredByUserId: req.user!.id,
@@ -5006,9 +5144,20 @@ app.post(
         providerPreset,
       });
 
+      let samLiveCheck: Record<string, unknown> | null = null;
+      const shouldRunLiveSam =
+        body.include_live_sam === true ||
+        Boolean(String(body.sam_api_token || '').trim()) ||
+        Boolean(String(body.sam_wallet_id || '').trim());
+      if (shouldRunLiveSam) {
+        const liveOut = await executeSandboxSamTest(body);
+        samLiveCheck = liveOut.payload as Record<string, unknown>;
+      }
+
       res.json({
         ok: true,
         report,
+        ...(samLiveCheck ? { sam_live_check: samLiveCheck } : {}),
         ...buildAdminSandboxBundle(),
       });
     } catch (err) {

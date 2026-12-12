@@ -542,6 +542,16 @@ export function parseOrderTimestampMs(ts) {
   return Number.isFinite(ms) ? ms : NaN;
 }
 
+export function formatOrderTimestamp(ts) {
+  const raw = String(ts ?? '').trim();
+  if (!raw) return '-';
+  const ms = parseOrderTimestampMs(raw);
+  if (!Number.isFinite(ms)) return raw;
+  const d = new Date(ms);
+  const pad2 = (n) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())} ${pad2(d.getHours())}:${pad2(d.getMinutes())}:${pad2(d.getSeconds())}`;
+}
+
 function arUnit(n, singular, dual, pluralFew, pluralMany) {
   if (n === 1) return singular;
   if (n === 2) return dual;
@@ -596,10 +606,27 @@ export function getOrderDurationInfo(ord, lang = 'ar') {
     const startMs = parseOrderTimestampMs(ord.created_at);
     const endMs = parseOrderTimestampMs(ord.completed_at);
     if (Number.isFinite(startMs) && Number.isFinite(endMs) && endMs >= startMs) {
-      const formatted = formatElapsedDuration(Math.round((endMs - startMs) / 1000), lang);
+      let diffSec = Math.round((endMs - startMs) / 1000);
+      if (diffSec === 0 && Number(ord.response_time_sec || 0) > 0) {
+        diffSec = Number(ord.response_time_sec);
+      }
+      const formatted = formatElapsedDuration(diffSec, lang);
       return {
         text: isAr ? `رُفض بعد ${formatted}` : `Rejected after ${formatted}`,
         shortText: isAr ? `مرفوض (${formatted})` : `Rejected (${formatted})`,
+        seconds: diffSec,
+        isPending: false,
+        isCompleted: false,
+        isRejected: true,
+      };
+    }
+    const fallbackSec = Number(ord.response_time_sec || 0);
+    if (fallbackSec > 0) {
+      const formatted = formatElapsedDuration(fallbackSec, lang);
+      return {
+        text: isAr ? `رُفض بعد ${formatted}` : `Rejected after ${formatted}`,
+        shortText: isAr ? `مرفوض (${formatted})` : `Rejected (${formatted})`,
+        seconds: fallbackSec,
         isPending: false,
         isCompleted: false,
         isRejected: true,

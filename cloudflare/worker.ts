@@ -33,6 +33,7 @@ import {
   extractOrderEntryFromStatusResponse,
   extractPaginationNextStep,
   extractRawStatusValue,
+  formatUtcSqliteTimestamp,
   getCachedProviderCatalog,
   invalidateProviderCatalogCache,
   isProviderRateLimitError,
@@ -40,8 +41,10 @@ import {
   normalizeProviderStatus,
   parseProviderProtocolConfig,
   parseRawProviderBody,
+  redactProviderApiToken,
   resolveCatalogProtocolMode,
   resolveClientApiBaseRoot,
+  resolveProviderFinalEventTimestamp,
   resolveProviderRateLimitPolicy,
   serializeRawProviderResponse,
   setCachedProviderCatalog,
@@ -100,6 +103,9 @@ export interface Env {
   INITIAL_ADMIN_PASSWORD?: string;
   SAM_API_KEY?: string;
   SAM_WALLET_ID?: string;
+  AUTO_DEPOSIT_SIMULATION_MODE?: string;
+  AUTO_DEPOSIT_SIMULATION_LOCKED?: string;
+  NODE_ENV?: string;
 }
 
 const DEFAULT_GOOGLE_CLIENT_ID =
@@ -153,6 +159,7 @@ interface WorkerUserRow {
   pin_enabled: number;
   pin_hash: string;
   balance_usd: number;
+  sandbox_balance_usd?: number;
   debit_balance_usd: number;
   debit_enabled: number;
   debit_limit_usd: number;
@@ -161,6 +168,10 @@ interface WorkerUserRow {
   referral_code: string;
   referred_by_id: number | null;
   preferred_currency: string;
+  telegram_chat_id?: string;
+  telegram_username?: string;
+  telegram_link_token?: string;
+  telegram_notify_enabled?: number;
   api_enabled: number;
   api_token: string | null;
   is_active: number;
@@ -510,7 +521,8 @@ function resolveWorkerAdminPathPermission(subPath: string): WorkerAdminPermissio
     subPath.startsWith('/payment-methods') ||
     subPath.startsWith('/deposit-methods') ||
     subPath.startsWith('/store-cards') ||
-    subPath.startsWith('/profits')
+    subPath.startsWith('/profits') ||
+    subPath.startsWith('/auto-deposit-sandbox')
   ) {
     return 'finance';
   }
@@ -543,7 +555,8 @@ function resolveWorkerAdminPathPermission(subPath: string): WorkerAdminPermissio
     subPath.startsWith('/appearance') ||
     subPath.startsWith('/sliders') ||
     subPath.startsWith('/news-ticker') ||
-    subPath.startsWith('/settings')
+    subPath.startsWith('/settings') ||
+    subPath.startsWith('/smart-alerts')
   ) {
     return 'settings';
   }
@@ -579,6 +592,7 @@ async function sanitizeWorkerUser(row: WorkerUserRow, env: Env) {
     totp_enabled: Boolean(row.totp_enabled),
     pin_enabled: Boolean(row.pin_enabled),
     balance_usd: Number(row.balance_usd || 0),
+    sandbox_balance_usd: Number(row.sandbox_balance_usd || 0),
     debit_balance_usd: Number(row.debit_balance_usd || 0),
     debit_enabled: Boolean(row.debit_enabled),
     debit_limit_usd: Number(row.debit_limit_usd || 0),
@@ -587,6 +601,10 @@ async function sanitizeWorkerUser(row: WorkerUserRow, env: Env) {
     discount_percent: normalizeWorkerUserDiscount(row.discount_percent),
     referral_code: row.referral_code || `EX${row.id}REF`,
     preferred_currency: row.preferred_currency || 'USD',
+    telegram_chat_id: row.telegram_chat_id || '',
+    telegram_username: row.telegram_username || '',
+    telegram_notify_enabled:
+      row.telegram_notify_enabled === undefined ? true : Boolean(row.telegram_notify_enabled),
     api_enabled: Boolean(row.api_enabled),
     api_token: row.api_enabled ? row.api_token : null,
     is_active: Boolean(row.is_active),
@@ -1223,21 +1241,24 @@ function isWorkerUniqueConstraintError(err: unknown): boolean {
 
 async function hasExistingWorkerVerifiedDeposit(
   env: Env,
-  params: { referenceCode?: string; samTxId?: string; methodId?: number }
+  params: { referenceCode?: string; samTxId?: string; methodId?: number; isTest?: boolean }
 ): Promise<boolean> {
   const ref = normalizeWorkerSamTransactionRef(params.referenceCode);
   const txId = normalizeWorkerSamTransactionRef(params.samTxId);
   const methodId = Number(params.methodId || 0);
+  const testFlag = params.isTest ? 1 : 0;
 
   if (txId) {
     const lockedByTx = await env.DB.prepare(
-      "SELECT id FROM verified_deposit_transactions WHERE (sam_tx_id = ? OR transaction_ref = ?) AND status = 'verified' LIMIT 1"
+      "SELECT id FROM verified_deposit_transactions WHERE (sam_tx_id = ? OR transaction_ref = ?) AND status = 'verified' AND COALESCE(is_test, 0) = ? LIMIT 1"
     )
-      .bind(txId, txId)
+      .bind(txId, txId, testFlag)
       .first<{ id: number }>();
     if (lockedByTx) return true;
-    const legacyTx = await env.DB.prepare("SELECT id FROM deposits WHERE sam_tx_id = ? AND status = 'approved' LIMIT 1")
-      .bind(txId)
+    const legacyTx = await env.DB.prepare(
+      "SELECT id FROM deposits WHERE sam_tx_id = ? AND status = 'approved' AND COALESCE(is_test, 0) = ? LIMIT 1"
+    )
+      .bind(txId, testFlag)
       .first<{ id: number }>();
     if (legacyTx) return true;
   }
@@ -1249,28 +1270,29 @@ async function hasExistingWorkerVerifiedDeposit(
             `SELECT id FROM verified_deposit_transactions
              WHERE ((transaction_ref = ? AND (deposit_method_id = ? OR deposit_method_id = 0)) OR sam_tx_id = ?)
                AND status = 'verified'
+               AND COALESCE(is_test, 0) = ?
              LIMIT 1`
           )
-            .bind(ref, methodId, ref)
+            .bind(ref, methodId, ref, testFlag)
             .first<{ id: number }>()
         : await env.DB.prepare(
-            "SELECT id FROM verified_deposit_transactions WHERE (transaction_ref = ? OR sam_tx_id = ?) AND status = 'verified' LIMIT 1"
+            "SELECT id FROM verified_deposit_transactions WHERE (transaction_ref = ? OR sam_tx_id = ?) AND status = 'verified' AND COALESCE(is_test, 0) = ? LIMIT 1"
           )
-            .bind(ref, ref)
+            .bind(ref, ref, testFlag)
             .first<{ id: number }>();
     if (lockedByRef) return true;
 
     const legacyRef =
       methodId > 0
         ? await env.DB.prepare(
-            "SELECT id FROM deposits WHERE (sam_tx_id = ? OR (reference_code = ? AND deposit_method_id = ?)) AND status = 'approved' LIMIT 1"
+            "SELECT id FROM deposits WHERE (sam_tx_id = ? OR (reference_code = ? AND deposit_method_id = ?)) AND status = 'approved' AND COALESCE(is_test, 0) = ? LIMIT 1"
           )
-            .bind(ref, ref, methodId)
+            .bind(ref, ref, methodId, testFlag)
             .first<{ id: number }>()
         : await env.DB.prepare(
-            "SELECT id FROM deposits WHERE (sam_tx_id = ? OR reference_code = ?) AND status = 'approved' LIMIT 1"
+            "SELECT id FROM deposits WHERE (sam_tx_id = ? OR reference_code = ?) AND status = 'approved' AND COALESCE(is_test, 0) = ? LIMIT 1"
           )
-            .bind(ref, ref)
+            .bind(ref, ref, testFlag)
             .first<{ id: number }>();
     if (legacyRef) return true;
   }
@@ -2254,11 +2276,15 @@ async function approveWorkerPendingDepositAtomically(
   const claimMethodId = Number(dep.deposit_method_id || 0);
 
   if (claimTxId) {
-    const dup = await env.DB.prepare("SELECT id FROM deposits WHERE sam_tx_id = ? AND status = 'approved' AND id != ? LIMIT 1")
+    const dup = await env.DB.prepare(
+      "SELECT id FROM deposits WHERE sam_tx_id = ? AND status = 'approved' AND COALESCE(is_test, 0) = 0 AND id != ? LIMIT 1"
+    )
       .bind(claimTxId, dep.id)
       .first<{ id: number }>();
     if (dup) return { ok: false, duplicateTx: true };
-    const dupLocked = await env.DB.prepare("SELECT id FROM verified_deposit_transactions WHERE sam_tx_id = ? AND status = 'verified' LIMIT 1")
+    const dupLocked = await env.DB.prepare(
+      "SELECT id FROM verified_deposit_transactions WHERE sam_tx_id = ? AND status = 'verified' AND COALESCE(is_test, 0) = 0 LIMIT 1"
+    )
       .bind(claimTxId)
       .first<{ id: number }>();
     if (dupLocked) return { ok: false, duplicateTx: true };
@@ -3034,6 +3060,73 @@ async function getWorkerOrderMessageDefaults(env: Env): Promise<{
   return { ...DEFAULT_ORDER_MESSAGES };
 }
 
+function normalizeWorkerOrderTargetKey(inputs: Record<string, unknown> | null | undefined): string {
+  if (!inputs || typeof inputs !== 'object' || Array.isArray(inputs)) return '';
+  const pairs: string[] = [];
+  const keys = Object.keys(inputs).sort((a, b) => a.localeCompare(b));
+  for (const key of keys) {
+    const k = key.trim().toLowerCase();
+    const v = String(inputs[key] ?? '')
+      .trim()
+      .replace(/\s+/g, ' ')
+      .toLowerCase();
+    if (k && v) {
+      pairs.push(`${k}=${v}`);
+    }
+  }
+  return pairs.join('&');
+}
+
+async function findWorkerActiveOrderCooldown(
+  env: Env,
+  userId: number,
+  productId: number,
+  inputs: Record<string, unknown>,
+  cooldownSeconds = 40
+): Promise<{ active: boolean; retryAfterSeconds: number; expiresInMs: number }> {
+  const targetKey = normalizeWorkerOrderTargetKey(inputs);
+  if (!userId || !productId || !targetKey) {
+    return { active: false, retryAfterSeconds: 0, expiresInMs: 0 };
+  }
+  const windowSec = Math.max(1, Number(cooldownSeconds) || 40);
+  const res = await env.DB.prepare(
+    `SELECT id, customer_inputs_json, created_at
+     FROM orders
+     WHERE user_id = ?
+       AND product_id = ?
+       AND status != 'rejected'
+       AND created_at >= datetime('now', ?)
+     ORDER BY id DESC
+     LIMIT 25`
+  )
+    .bind(userId, productId, `-${windowSec + 5} seconds`)
+    .all<{ id: number; customer_inputs_json: string; created_at: string }>();
+
+  const nowMs = Date.now();
+  for (const row of res.results) {
+    let parsed: Record<string, unknown> = {};
+    try {
+      const p = JSON.parse(row.customer_inputs_json || '{}');
+      if (p && typeof p === 'object' && !Array.isArray(p)) parsed = p as Record<string, unknown>;
+    } catch {
+      parsed = {};
+    }
+    if (normalizeWorkerOrderTargetKey(parsed) !== targetKey) continue;
+    const createdMs = Date.parse(`${String(row.created_at || '').replace(' ', 'T')}Z`);
+    if (!Number.isFinite(createdMs)) continue;
+    const elapsedSec = Math.max(0, (nowMs - createdMs) / 1000);
+    if (elapsedSec < windowSec) {
+      const remainingExactSec = Math.max(0.1, windowSec - elapsedSec);
+      return {
+        active: true,
+        retryAfterSeconds: Math.max(1, Math.min(windowSec, Math.ceil(remainingExactSec))),
+        expiresInMs: Math.max(1000, Math.ceil(remainingExactSec * 1000)),
+      };
+    }
+  }
+  return { active: false, retryAfterSeconds: 0, expiresInMs: 0 };
+}
+
 async function refundWorkerOrderAtomically(
   env: Env,
   orderId: number,
@@ -3045,15 +3138,37 @@ async function refundWorkerOrderAtomically(
   rejectNote: string,
   elapsedSec?: number,
   providerErrorCode = '',
-  providerLastError = ''
+  providerLastError = '',
+  completedAtSql?: string
 ): Promise<void> {
   const curOrd = await env.DB.prepare(
-    'SELECT id, user_id, order_code, status, total_price_usd FROM orders WHERE id = ?'
+    'SELECT id, user_id, order_code, status, total_price_usd, created_at FROM orders WHERE id = ?'
   )
     .bind(orderId)
-    .first<{ id: number; user_id: number; order_code: string; status: string; total_price_usd: number }>();
+    .first<{
+      id: number;
+      user_id: number;
+      order_code: string;
+      status: string;
+      total_price_usd: number;
+      created_at?: string;
+    }>();
 
   if (!curOrd || curOrd.status === 'rejected' || curOrd.status === 'completed') return;
+
+  const finalCompletedAtSql =
+    completedAtSql && /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/.test(completedAtSql)
+      ? completedAtSql
+      : formatUtcSqliteTimestamp(Date.now());
+  const computedElapsed = (() => {
+    if (typeof elapsedSec === 'number') return elapsedSec;
+    const cMs = Date.parse(`${String(curOrd.created_at || '').replace(' ', 'T')}Z`);
+    const eMs = Date.parse(`${finalCompletedAtSql.replace(' ', 'T')}Z`);
+    if (Number.isFinite(cMs) && Number.isFinite(eMs)) {
+      return Math.max(1, Math.round((eMs - cMs) / 1000));
+    }
+    return null;
+  })();
 
   const upd = await env.DB.prepare(
     `UPDATE orders
@@ -3068,7 +3183,8 @@ async function refundWorkerOrderAtomically(
          api_order_id = CASE WHEN ? != '' THEN ? ELSE api_order_id END,
          response_time_sec = COALESCE(?, response_time_sec),
          admin_note = ?,
-         provider_last_checked_at = datetime('now')
+         provider_last_checked_at = datetime('now'),
+         completed_at = COALESCE(completed_at, ?)
      WHERE id = ? AND status IN ('pending', 'processing')`
   )
     .bind(
@@ -3085,8 +3201,9 @@ async function refundWorkerOrderAtomically(
       rawResponse.slice(0, 60000),
       extOrderId,
       extOrderId,
-      typeof elapsedSec === 'number' ? elapsedSec : null,
+      computedElapsed,
       rejectNote.slice(0, 16000),
+      finalCompletedAtSql,
       curOrd.id
     )
     .run();
@@ -3119,6 +3236,7 @@ async function refundWorkerOrderAtomically(
       .bind(curOrd.user_id, refundAmt, curOrd.order_code, rejectNote.slice(0, 300))
       .run();
   }
+  void notifyWorkerCustomerOrderTelegram(env, curOrd.id).catch(() => null);
 }
 
 async function dispatchWorkerOrderToExternalProvider(env: Env, orderId: number): Promise<void> {
@@ -3133,6 +3251,7 @@ async function dispatchWorkerOrderToExternalProvider(env: Env, orderId: number):
       order_uuid: string;
       product_name_en: string;
       quantity: number;
+      created_at?: string;
       customer_inputs_json: string;
       provider_id: number | null;
       prod_provider_id: number | null;
@@ -3189,22 +3308,31 @@ async function dispatchWorkerOrderToExternalProvider(env: Env, orderId: number):
     const elapsedSec = Math.max(1, Math.round((Date.now() - startedAt) / 1000));
     const rawText = await res.text().catch(() => '');
     const parsed = parseRawProviderBody(rawText);
-    const serializedRaw = serializeRawProviderResponse(rawText, parsed);
+    const serializedRaw = redactProviderApiToken(
+      serializeRawProviderResponse(rawText, parsed),
+      prov.api_token
+    );
     const rawObj =
       parsed && typeof parsed === 'object' && !Array.isArray(parsed)
         ? (parsed as Record<string, any>)
         : {};
     const inner = rawObj.data && typeof rawObj.data === 'object' && !Array.isArray(rawObj.data) ? rawObj.data : rawObj;
-    const extOrderId = extractExternalOrderIdFromResponse(parsed, ord.order_code);
+    const realExtOrderId = extractExternalOrderIdFromResponse(parsed);
+    const extOrderId = realExtOrderId || `PRV-${ord.order_code}`;
     const rawStatusStr = extractRawStatusValue(inner) || extractRawStatusValue(rawObj);
     const statusNorm = normalizeProviderStatus(rawStatusStr);
     const topUpper = String(rawObj.status || '').trim().toUpperCase();
-    const errCode = String(rawObj.code ?? inner.code ?? rawObj.error_code ?? '').trim().slice(0, 32);
+    const errCode = String(
+      rawObj.code ?? inner.code ?? rawObj.error_code ?? (!res.ok && res.status >= 400 ? res.status : '')
+    )
+      .trim()
+      .slice(0, 32);
 
     const isRejectedByProvider =
       topUpper === 'ERROR' ||
       rawObj.ok === false ||
-      Boolean(rawObj.error && !extOrderId) ||
+      rawObj.success === false ||
+      Boolean(rawObj.error && !realExtOrderId) ||
       statusNorm.canonical === 'cancelled' ||
       statusNorm.canonical === 'refunded' ||
       statusNorm.canonical === 'failed' ||
@@ -3216,12 +3344,15 @@ async function dispatchWorkerOrderToExternalProvider(env: Env, orderId: number):
         : 'cancelled'
       : statusNorm.canonical;
 
-    const extractedReply = extractFullProviderReply(
-      Object.keys(inner).length > 0 ? inner : rawObj,
-      parsed,
-      rawText,
-      canonicalForExtraction
-    ).slice(0, 16000);
+    const extractedReply = redactProviderApiToken(
+      extractFullProviderReply(
+        Object.keys(inner).length > 0 ? inner : rawObj,
+        parsed,
+        rawText,
+        canonicalForExtraction
+      ).slice(0, 16000),
+      prov.api_token
+    );
 
     const msgDefaults = await getWorkerOrderMessageDefaults(env);
 
@@ -3241,6 +3372,12 @@ async function dispatchWorkerOrderToExternalProvider(env: Env, orderId: number):
         msgDefaults.default_reject_reply,
         fullReason
       );
+      const eventTiming = resolveProviderFinalEventTimestamp({
+        entry: Object.keys(inner).length > 0 ? inner : rawObj,
+        fullPayload: parsed,
+        createdAt: ord.created_at || startedAt,
+        canonicalStatus: canonicalForExtraction || 'failed',
+      });
       await refundWorkerOrderAtomically(
         env,
         ord.id,
@@ -3250,14 +3387,33 @@ async function dispatchWorkerOrderToExternalProvider(env: Env, orderId: number):
         extractedReply || fullReason,
         serializedRaw,
         rejectNote,
-        elapsedSec,
+        Math.max(elapsedSec, eventTiming.elapsedSec),
         errCode,
-        ''
+        '',
+        eventTiming.completedAtSql
       );
+      const issueKind = classifyWorkerProviderErrorIssueKind(errCode, fullReason);
+      if (['balance', 'auth', 'rate_limit', 'maintenance'].includes(issueKind)) {
+        void notifyWorkerProviderIssueAlert(env, {
+          providerId: prov.id,
+          providerName: prov.name,
+          issueKind,
+          reason: fullReason,
+          errorCode: errCode,
+          orderCode: ord.order_code,
+          orderId: ord.id,
+        }).catch(() => null);
+      }
       return;
     }
 
-    const nextStatus = statusNorm.canonical === 'completed' ? 'completed' : 'processing';
+    const ptypeCanonical = normalizeWorkerProviderType(prov.provider_type);
+    const isCompletedOnAccept =
+      statusNorm.legacy === 'accept' &&
+      (ptypeCanonical === 'ahminix' ||
+        ptypeCanonical === 'technorex' ||
+        (ptypeCanonical === 'meqdad' && Boolean(extractedReply)));
+    const nextStatus = statusNorm.canonical === 'completed' || isCompletedOnAccept ? 'completed' : 'processing';
     const provStatusVal = statusNorm.legacy || (nextStatus === 'completed' ? 'done' : 'accept');
     const normalizedStatusVal =
       statusNorm.canonical || (nextStatus === 'completed' ? 'completed' : 'processing');
@@ -3270,6 +3426,15 @@ async function dispatchWorkerOrderToExternalProvider(env: Env, orderId: number):
           )
         : extractedReply || (res.ok ? `تم الإرسال إلى المزود (${prov.name})` : `استجابة المزود (${res.status})`);
     const errOnHttp = !res.ok ? `HTTP ${res.status} أثناء الإرسال للمزود` : '';
+    const completedTiming =
+      nextStatus === 'completed'
+        ? resolveProviderFinalEventTimestamp({
+            entry: Object.keys(inner).length > 0 ? inner : rawObj,
+            fullPayload: parsed,
+            createdAt: ord.created_at || startedAt,
+            canonicalStatus: 'completed',
+          })
+        : null;
 
     await env.DB.prepare(
       `UPDATE orders
@@ -3286,7 +3451,7 @@ async function dispatchWorkerOrderToExternalProvider(env: Env, orderId: number):
            response_time_sec = ?,
            admin_note = ?,
            provider_last_checked_at = datetime('now'),
-           completed_at = CASE WHEN ? = 'completed' THEN COALESCE(completed_at, datetime('now')) ELSE completed_at END
+           completed_at = CASE WHEN ? = 'completed' THEN COALESCE(completed_at, ?) ELSE completed_at END
        WHERE id = ?`
     )
       .bind(
@@ -3305,12 +3470,16 @@ async function dispatchWorkerOrderToExternalProvider(env: Env, orderId: number):
         extractedReply,
         serializedRaw,
         serializedRaw,
-        elapsedSec,
+        completedTiming ? Math.max(elapsedSec, completedTiming.elapsedSec) : elapsedSec,
         note.slice(0, 16000),
         nextStatus,
+        completedTiming ? completedTiming.completedAtSql : formatUtcSqliteTimestamp(Date.now()),
         ord.id
       )
       .run();
+    if (nextStatus === 'completed') {
+      void notifyWorkerCustomerOrderTelegram(env, ord.id).catch(() => null);
+    }
   } catch (err) {
     const elapsedSec = Math.max(1, Math.round((Date.now() - startedAt) / 1000));
     const errText = ((err as Error)?.message || 'تعذر الاتصال بالمزود').slice(0, 500);
@@ -3327,6 +3496,14 @@ async function dispatchWorkerOrderToExternalProvider(env: Env, orderId: number):
     )
       .bind(errText, elapsedSec, `تمت محاولة الإرسال التلقائي إلى المزود (${prov.name})`, ord.id)
       .run();
+    void notifyWorkerProviderIssueAlert(env, {
+      providerId: prov.id,
+      providerName: prov.name,
+      issueKind: isProviderRateLimitError(err) ? 'rate_limit' : 'outage',
+      reason: errText,
+      orderCode: ord.order_code,
+      orderId: ord.id,
+    }).catch(() => null);
   }
 }
 
@@ -3341,7 +3518,7 @@ interface WorkerOrderSyncOutcome {
 async function applyWorkerExternalProviderOrderPayload(
   env: Env,
   orderId: number,
-  prov: { id: number; name: string; provider_type?: string },
+  prov: { id: number; name: string; provider_type?: string; api_token?: string },
   parsedPayload: unknown,
   rawText: string,
   elapsedOverride?: number
@@ -3361,7 +3538,10 @@ async function applyWorkerExternalProviderOrderPayload(
     }>();
   if (!ord) return { ok: false, changed: false, status: '', normalizedStatus: '', error: 'الطلب غير موجود' };
 
-  const serializedRaw = serializeRawProviderResponse(rawText, parsedPayload);
+  const serializedRaw = redactProviderApiToken(
+    serializeRawProviderResponse(rawText, parsedPayload),
+    prov.api_token
+  );
   const entry = extractOrderEntryFromStatusResponse(parsedPayload, {
     apiOrderId: ord.api_order_id,
     orderUuid: ord.order_uuid,
@@ -3399,12 +3579,15 @@ async function applyWorkerExternalProviderOrderPayload(
     return { ok: true, changed: false, status: ord.status, normalizedStatus: statusNorm.canonical };
   }
 
-  const extractedReply = extractFullProviderReply(
-    entry,
-    parsedPayload,
-    rawText,
-    statusNorm.canonical
-  ).slice(0, 16000);
+  const extractedReply = redactProviderApiToken(
+    extractFullProviderReply(
+      entry,
+      parsedPayload,
+      rawText,
+      statusNorm.canonical
+    ).slice(0, 16000),
+    prov.api_token
+  );
   const extOrderId =
     extractExternalOrderIdFromResponse(entry) ||
     String(entry.order_id ?? entry.id ?? entry.order ?? ord.api_order_id ?? '').trim().slice(0, 120);
@@ -3439,6 +3622,12 @@ async function applyWorkerExternalProviderOrderPayload(
       msgDefaults.default_reject_reply,
       combinedProvReason
     );
+    const rejectTiming = resolveProviderFinalEventTimestamp({
+      entry,
+      fullPayload: parsedPayload,
+      createdAt: ord.created_at,
+      canonicalStatus: statusNorm.canonical,
+    });
     await refundWorkerOrderAtomically(
       env,
       ord.id,
@@ -3448,25 +3637,31 @@ async function applyWorkerExternalProviderOrderPayload(
       extractedReply || combinedProvReason,
       serializedRaw,
       rejectNote,
-      elapsedOverride,
+      typeof elapsedOverride === 'number' ? elapsedOverride : rejectTiming.elapsedSec,
       errCode,
-      ''
+      '',
+      rejectTiming.completedAtSql
     );
     return { ok: true, changed: true, status: 'rejected', normalizedStatus: statusNorm.canonical };
   }
 
   const ptypeCanonical = normalizeWorkerProviderType(prov.provider_type);
-  const isCompletedOnAccept = (ptypeCanonical === 'ahminix' || ptypeCanonical === 'technorex') && statusNorm.legacy === 'accept';
+  const isCompletedOnAccept =
+    statusNorm.legacy === 'accept' &&
+    (ptypeCanonical === 'ahminix' ||
+      ptypeCanonical === 'technorex' ||
+      (ptypeCanonical === 'meqdad' && Boolean(extractedReply)));
   if (statusNorm.canonical === 'completed' || isCompletedOnAccept) {
-    const createdMs = Date.parse(`${String(ord.created_at || '').replace(' ', 'T')}Z`);
+    const completedTiming = resolveProviderFinalEventTimestamp({
+      entry,
+      fullPayload: parsedPayload,
+      createdAt: ord.created_at,
+      canonicalStatus: 'completed',
+    });
     const elapsedSec =
       typeof elapsedOverride === 'number'
         ? elapsedOverride
-        : Number(ord.response_time_sec || 0) > 0
-          ? Number(ord.response_time_sec)
-          : Number.isFinite(createdMs)
-            ? Math.max(1, Math.round((Date.now() - createdMs) / 1000))
-            : 2;
+        : completedTiming.elapsedSec;
     const doneNote = buildOrderFinalNoteWithSiteDefault(
       extractedReply,
       msgDefaults.default_accept_reply,
@@ -3487,7 +3682,7 @@ async function applyWorkerExternalProviderOrderPayload(
            admin_note = CASE WHEN ? != '' THEN ? ELSE admin_note END,
            response_time_sec = ?,
            provider_last_checked_at = datetime('now'),
-           completed_at = COALESCE(completed_at, datetime('now'))
+           completed_at = COALESCE(completed_at, ?)
        WHERE id = ? AND status IN ('pending', 'processing')`
     )
       .bind(
@@ -3505,9 +3700,11 @@ async function applyWorkerExternalProviderOrderPayload(
         doneNote.slice(0, 16000),
         doneNote.slice(0, 16000),
         elapsedSec,
+        completedTiming.completedAtSql,
         ord.id
       )
       .run();
+    void notifyWorkerCustomerOrderTelegram(env, ord.id).catch(() => null);
     return { ok: true, changed: true, status: 'completed', normalizedStatus: 'completed' };
   }
 
@@ -3642,6 +3839,16 @@ async function syncWorkerProviderOrderStatusDetailed(
   )
     .bind(lastErr.slice(0, 500), ord.id)
     .run();
+  if (lastErr) {
+    const issueKind = classifyWorkerProviderErrorIssueKind('', lastErr);
+    void notifyWorkerProviderIssueAlert(env, {
+      providerId: prov.id,
+      providerName: prov.name,
+      issueKind,
+      reason: lastErr,
+      orderId: ord.id,
+    }).catch(() => null);
+  }
   return { ok: false, changed: false, status: ord.status, normalizedStatus: '', error: lastErr || undefined };
 }
 
@@ -4551,6 +4758,2778 @@ async function migrateWorkerTermsSupportHandle(env: Env): Promise<void> {
     .catch(() => null);
 }
 
+// ==================== SMART ALERTS & TELEGRAM ENGINE ====================
+const WORKER_SMART_ALERTS_SETTINGS_KEY = 'smart_alerts_config_json';
+const WORKER_TELEGRAM_API_ORIGIN = 'https://api.telegram.org';
+const WORKER_TELEGRAM_CHAT_ID_REGEX = /^-?\d{5,20}$/;
+
+interface WorkerSmartAlertsConfig {
+  enabled: boolean;
+  bot_token: string;
+  bot_username: string;
+  admin_chat_id: string;
+  low_balance_enabled: boolean;
+  low_balance_threshold_usd: number;
+  provider_outage_enabled: boolean;
+  pending_orders_enabled: boolean;
+  pending_orders_minutes: number;
+  customer_order_notify_enabled: boolean;
+  in_app_admin_alerts_enabled: boolean;
+  cooldown_minutes: number;
+}
+
+interface WorkerAdminSmartAlertsDto {
+  enabled: boolean;
+  has_bot_token: boolean;
+  bot_token_masked: string;
+  bot_username: string;
+  admin_chat_id: string;
+  low_balance_enabled: boolean;
+  low_balance_threshold_usd: number;
+  provider_outage_enabled: boolean;
+  pending_orders_enabled: boolean;
+  pending_orders_minutes: number;
+  customer_order_notify_enabled: boolean;
+  in_app_admin_alerts_enabled: boolean;
+  cooldown_minutes: number;
+}
+
+interface WorkerSmartAlertLogRow {
+  id: number;
+  alert_type: string;
+  severity: string;
+  target_channel: string;
+  provider_id: number | null;
+  order_id: number | null;
+  user_id: number | null;
+  title: string;
+  message: string;
+  status: string;
+  error_text: string;
+  dedupe_key: string;
+  created_at: string;
+}
+
+const DEFAULT_WORKER_SMART_ALERTS_CONFIG: WorkerSmartAlertsConfig = {
+  enabled: false,
+  bot_token: '',
+  bot_username: '',
+  admin_chat_id: '',
+  low_balance_enabled: true,
+  low_balance_threshold_usd: 20,
+  provider_outage_enabled: true,
+  pending_orders_enabled: true,
+  pending_orders_minutes: 5,
+  customer_order_notify_enabled: false,
+  in_app_admin_alerts_enabled: true,
+  cooldown_minutes: 30,
+};
+
+let workerLastPeriodicSmartScanMs = 0;
+
+function isValidWorkerTelegramChatId(raw: string): boolean {
+  return WORKER_TELEGRAM_CHAT_ID_REGEX.test(String(raw || '').trim());
+}
+
+function parseWorkerAdminChatIds(raw: string): string[] {
+  const parts = String(raw || '')
+    .split(/[\s,;]+/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+  const valid: string[] = [];
+  const seen = new Set<string>();
+  for (const p of parts) {
+    if (WORKER_TELEGRAM_CHAT_ID_REGEX.test(p) && !seen.has(p)) {
+      seen.add(p);
+      valid.push(p);
+    }
+  }
+  return valid;
+}
+
+function sanitizeWorkerBotUsername(raw: unknown): string {
+  return String(raw || '')
+    .trim()
+    .replace(/^@+/, '')
+    .replace(/[^A-Za-z0-9_]/g, '')
+    .slice(0, 64);
+}
+
+function isLikelyMaskedWorkerToken(raw: string): boolean {
+  const s = String(raw || '').trim();
+  return !s || s.includes('••••') || s.includes('***');
+}
+
+function isValidWorkerTelegramBotToken(raw: string): boolean {
+  const s = String(raw || '').trim();
+  return /^\d{5,16}:[A-Za-z0-9_-]{20,100}$/.test(s);
+}
+
+function maskWorkerTelegramBotToken(raw: string): string {
+  const s = String(raw || '').trim();
+  if (!s) return '';
+  const colonIdx = s.indexOf(':');
+  if (colonIdx > 0) {
+    const botId = s.slice(0, colonIdx);
+    const tail = s.slice(-4);
+    return `${botId}:••••••••${tail}`;
+  }
+  if (s.length <= 8) return '••••••••';
+  return `${s.slice(0, 3)}••••••••${s.slice(-3)}`;
+}
+
+function clampWorkerNum(raw: unknown, fallback: number, min: number, max: number): number {
+  const n = Number(raw);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.max(min, Math.min(max, n));
+}
+
+async function fetchWithWorkerTimeout(url: string, init: RequestInit, timeoutMs: number): Promise<Response> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await fetch(url, { ...init, signal: controller.signal });
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function getWorkerSmartAlertsConfig(env: Env): Promise<WorkerSmartAlertsConfig> {
+  try {
+    const row = await env.DB.prepare('SELECT value FROM settings WHERE key = ? LIMIT 1')
+      .bind(WORKER_SMART_ALERTS_SETTINGS_KEY)
+      .first<{ value: string }>();
+    if (!row?.value) return { ...DEFAULT_WORKER_SMART_ALERTS_CONFIG };
+    const parsed = JSON.parse(row.value) as Record<string, unknown>;
+    return {
+      enabled: Boolean(parsed.enabled),
+      bot_token: String(parsed.bot_token || '').trim(),
+      bot_username: sanitizeWorkerBotUsername(parsed.bot_username),
+      admin_chat_id: String(parsed.admin_chat_id || '').trim().slice(0, 240),
+      low_balance_enabled: parsed.low_balance_enabled !== false,
+      low_balance_threshold_usd: clampWorkerNum(parsed.low_balance_threshold_usd, 20, 0, 100000),
+      provider_outage_enabled: parsed.provider_outage_enabled !== false,
+      pending_orders_enabled: parsed.pending_orders_enabled !== false,
+      pending_orders_minutes: Math.round(clampWorkerNum(parsed.pending_orders_minutes, 5, 1, 1440)),
+      customer_order_notify_enabled: Boolean(parsed.customer_order_notify_enabled),
+      in_app_admin_alerts_enabled: parsed.in_app_admin_alerts_enabled !== false,
+      cooldown_minutes: Math.round(clampWorkerNum(parsed.cooldown_minutes, 30, 1, 1440)),
+    };
+  } catch {
+    return { ...DEFAULT_WORKER_SMART_ALERTS_CONFIG };
+  }
+}
+
+function toWorkerPublicAdminSmartAlertsDto(cfg: WorkerSmartAlertsConfig): WorkerAdminSmartAlertsDto {
+  return {
+    enabled: cfg.enabled,
+    has_bot_token: Boolean(cfg.bot_token),
+    bot_token_masked: maskWorkerTelegramBotToken(cfg.bot_token),
+    bot_username: cfg.bot_username,
+    admin_chat_id: cfg.admin_chat_id,
+    low_balance_enabled: cfg.low_balance_enabled,
+    low_balance_threshold_usd: cfg.low_balance_threshold_usd,
+    provider_outage_enabled: cfg.provider_outage_enabled,
+    pending_orders_enabled: cfg.pending_orders_enabled,
+    pending_orders_minutes: cfg.pending_orders_minutes,
+    customer_order_notify_enabled: cfg.customer_order_notify_enabled,
+    in_app_admin_alerts_enabled: cfg.in_app_admin_alerts_enabled,
+    cooldown_minutes: cfg.cooldown_minutes,
+  };
+}
+
+async function getWorkerPublicSmartAlertsFlags(env: Env): Promise<{
+  customer_telegram_notify_enabled: boolean;
+  telegram_bot_username: string;
+}> {
+  const cfg = await getWorkerSmartAlertsConfig(env);
+  return {
+    customer_telegram_notify_enabled: Boolean(
+      cfg.enabled && cfg.customer_order_notify_enabled && cfg.bot_token
+    ),
+    telegram_bot_username: cfg.bot_username || '',
+  };
+}
+
+async function fetchWorkerTelegramBotInfo(
+  botToken: string
+): Promise<{ ok: boolean; username?: string; first_name?: string; error?: string }> {
+  const token = String(botToken || '').trim();
+  if (!isValidWorkerTelegramBotToken(token)) {
+    return { ok: false, error: 'صيغة توكن بوت تيليجرام غير صالحة (مثال: 123456:ABC-DEF...)' };
+  }
+  try {
+    const url = `${WORKER_TELEGRAM_API_ORIGIN}/bot${encodeURIComponent(token)}/getMe`;
+    const res = await fetchWithWorkerTimeout(url, { method: 'GET' }, 7000);
+    const data = (await res.json().catch(() => ({}))) as {
+      ok?: boolean;
+      description?: string;
+      result?: { username?: string; first_name?: string };
+    };
+    if (!res.ok || !data?.ok || !data?.result) {
+      return {
+        ok: false,
+        error: data?.description || `فشل التحقق من بوت تيليجرام (HTTP ${res.status})`,
+      };
+    }
+    return {
+      ok: true,
+      username: sanitizeWorkerBotUsername(data.result.username || ''),
+      first_name: String(data.result.first_name || '').trim(),
+    };
+  } catch (err) {
+    return { ok: false, error: (err as Error)?.message || 'تعذر الاتصال بخوادم تيليجرام' };
+  }
+}
+
+async function sendWorkerTelegramMessage(
+  botToken: string,
+  chatId: string,
+  text: string
+): Promise<{ ok: boolean; error?: string }> {
+  const token = String(botToken || '').trim();
+  const cleanChat = String(chatId || '').trim();
+  if (!isValidWorkerTelegramBotToken(token)) {
+    return { ok: false, error: 'توكن البوت غير مهيأ أو غير صالح' };
+  }
+  if (!isValidWorkerTelegramChatId(cleanChat)) {
+    return { ok: false, error: 'معرف المحادثة (Chat ID) غير صالح' };
+  }
+  const cleanText = String(text || '').trim().slice(0, 4000);
+  if (!cleanText) {
+    return { ok: false, error: 'نص الرسالة فارغ' };
+  }
+
+  try {
+    const url = `${WORKER_TELEGRAM_API_ORIGIN}/bot${encodeURIComponent(token)}/sendMessage`;
+    const res = await fetchWithWorkerTimeout(
+      url,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          chat_id: cleanChat,
+          text: cleanText,
+          disable_web_page_preview: true,
+        }),
+      },
+      8000
+    );
+    const data = (await res.json().catch(() => ({}))) as { ok?: boolean; description?: string };
+    if (!res.ok || !data?.ok) {
+      return {
+        ok: false,
+        error: data?.description || `Telegram HTTP ${res.status}`,
+      };
+    }
+    return { ok: true };
+  } catch (err) {
+    return { ok: false, error: (err as Error)?.message || 'تعذر إرسال رسالة تيليجرام' };
+  }
+}
+
+async function saveWorkerSmartAlertsConfig(
+  env: Env,
+  input: Record<string, unknown>
+): Promise<{
+  config: WorkerSmartAlertsConfig;
+  dto: WorkerAdminSmartAlertsDto;
+  bot_verified: boolean;
+  bot_verify_error?: string;
+}> {
+  const prev = await getWorkerSmartAlertsConfig(env);
+  const clearToken = Boolean(input.clear_bot_token);
+  const rawTokenInput = typeof input.bot_token === 'string' ? input.bot_token.trim() : '';
+
+  let nextToken = prev.bot_token;
+  let tokenChanged = false;
+  if (clearToken) {
+    nextToken = '';
+    tokenChanged = true;
+  } else if (rawTokenInput && !isLikelyMaskedWorkerToken(rawTokenInput)) {
+    if (!isValidWorkerTelegramBotToken(rawTokenInput)) {
+      throw new Error('صيغة توكن بوت تيليجرام غير صالحة (يجب أن تكون بصيغة 123456:ABC...)');
+    }
+    nextToken = rawTokenInput;
+    tokenChanged = nextToken !== prev.bot_token;
+  }
+
+  const rawAdminChat =
+    input.admin_chat_id !== undefined ? String(input.admin_chat_id || '').trim() : prev.admin_chat_id;
+  if (rawAdminChat) {
+    const rawTokens = rawAdminChat
+      .split(/[\s,;]+/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+    const invalid = rawTokens.find((t) => !isValidWorkerTelegramChatId(t));
+    if (invalid) {
+      throw new Error(`معرف Chat ID غير صالح (${invalid}) — يجب أن يكون أرقاماً فقط مثل 123456789 أو -100...`);
+    }
+  }
+
+  let nextUsername =
+    input.bot_username !== undefined ? sanitizeWorkerBotUsername(input.bot_username) : prev.bot_username;
+  if (clearToken) nextUsername = '';
+
+  let botVerified = false;
+  let botVerifyError = '';
+  if (nextToken && (tokenChanged || !nextUsername)) {
+    const info = await fetchWorkerTelegramBotInfo(nextToken);
+    if (info.ok) {
+      botVerified = true;
+      if (info.username) nextUsername = info.username;
+    } else {
+      botVerifyError = info.error || '';
+    }
+  } else if (nextToken && nextUsername) {
+    botVerified = true;
+  }
+
+  const nextCfg: WorkerSmartAlertsConfig = {
+    enabled: input.enabled !== undefined ? Boolean(input.enabled) : prev.enabled,
+    bot_token: nextToken,
+    bot_username: nextUsername,
+    admin_chat_id: parseWorkerAdminChatIds(rawAdminChat).join(', '),
+    low_balance_enabled:
+      input.low_balance_enabled !== undefined ? Boolean(input.low_balance_enabled) : prev.low_balance_enabled,
+    low_balance_threshold_usd: clampWorkerNum(
+      input.low_balance_threshold_usd,
+      prev.low_balance_threshold_usd,
+      0,
+      100000
+    ),
+    provider_outage_enabled:
+      input.provider_outage_enabled !== undefined
+        ? Boolean(input.provider_outage_enabled)
+        : prev.provider_outage_enabled,
+    pending_orders_enabled:
+      input.pending_orders_enabled !== undefined
+        ? Boolean(input.pending_orders_enabled)
+        : prev.pending_orders_enabled,
+    pending_orders_minutes: Math.round(
+      clampWorkerNum(input.pending_orders_minutes, prev.pending_orders_minutes, 1, 1440)
+    ),
+    customer_order_notify_enabled:
+      input.customer_order_notify_enabled !== undefined
+        ? Boolean(input.customer_order_notify_enabled)
+        : prev.customer_order_notify_enabled,
+    in_app_admin_alerts_enabled:
+      input.in_app_admin_alerts_enabled !== undefined
+        ? Boolean(input.in_app_admin_alerts_enabled)
+        : prev.in_app_admin_alerts_enabled,
+    cooldown_minutes: Math.round(clampWorkerNum(input.cooldown_minutes, prev.cooldown_minutes, 1, 1440)),
+  };
+
+  await env.DB.prepare(
+    'INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value'
+  )
+    .bind(WORKER_SMART_ALERTS_SETTINGS_KEY, JSON.stringify(nextCfg))
+    .run();
+
+  return {
+    config: nextCfg,
+    dto: toWorkerPublicAdminSmartAlertsDto(nextCfg),
+    bot_verified: botVerified,
+    ...(botVerifyError ? { bot_verify_error: botVerifyError } : {}),
+  };
+}
+
+async function hasRecentWorkerAlertCooldown(
+  env: Env,
+  dedupeKey: string,
+  cooldownMinutes: number
+): Promise<boolean> {
+  if (!dedupeKey) return false;
+  const mins = Math.max(1, Math.round(cooldownMinutes || 30));
+  const row = await env.DB.prepare(
+    `SELECT id FROM smart_alert_logs
+     WHERE dedupe_key = ?
+       AND status IN ('sent', 'logged_only')
+       AND created_at > datetime('now', ?)
+     ORDER BY id DESC LIMIT 1`
+  )
+    .bind(dedupeKey, `-${mins} minutes`)
+    .first<{ id: number }>();
+  return Boolean(row);
+}
+
+async function recordWorkerSmartAlertLog(
+  env: Env,
+  entry: {
+    alert_type: string;
+    severity: 'info' | 'warning' | 'critical' | 'success';
+    target_channel: string;
+    provider_id?: number | null;
+    order_id?: number | null;
+    user_id?: number | null;
+    title: string;
+    message: string;
+    status: 'sent' | 'logged_only' | 'failed';
+    error_text?: string;
+    dedupe_key?: string;
+  }
+): Promise<void> {
+  try {
+    await env.DB.prepare(
+      `INSERT INTO smart_alert_logs (
+         alert_type, severity, target_channel, provider_id, order_id, user_id,
+         title, message, status, error_text, dedupe_key
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    )
+      .bind(
+        entry.alert_type.slice(0, 60),
+        entry.severity,
+        entry.target_channel.slice(0, 40),
+        entry.provider_id ?? null,
+        entry.order_id ?? null,
+        entry.user_id ?? null,
+        entry.title.slice(0, 240),
+        entry.message.slice(0, 4000),
+        entry.status,
+        String(entry.error_text || '').slice(0, 500),
+        String(entry.dedupe_key || '').slice(0, 160)
+      )
+      .run();
+  } catch {
+    // non-fatal logging failure
+  }
+}
+
+async function createWorkerInAppAdminNotifications(env: Env, title: string, message: string): Promise<void> {
+  try {
+    const admins = await env.DB.prepare("SELECT id FROM users WHERE role = 'admin' AND coalesce(is_active, 1) = 1")
+      .all<{ id: number }>();
+    if (!admins.results.length) return;
+    const stmt = env.DB.prepare('INSERT INTO notifications (user_id, title, message, is_read) VALUES (?, ?, ?, 0)');
+    const batch = admins.results.map((a) => stmt.bind(a.id, title.slice(0, 200), message.slice(0, 1200)));
+    await env.DB.batch(batch);
+  } catch {
+    // non-fatal
+  }
+}
+
+async function dispatchWorkerAdminSmartAlert(
+  env: Env,
+  params: {
+    alertType: string;
+    severity: 'info' | 'warning' | 'critical' | 'success';
+    title: string;
+    message: string;
+    providerId?: number | null;
+    orderId?: number | null;
+    dedupeKey?: string;
+    skipCooldown?: boolean;
+    bypassEnabledCheck?: boolean;
+  }
+): Promise<{ dispatched: boolean; skippedCooldown?: boolean; status: 'sent' | 'logged_only' | 'failed' | 'skipped'; error?: string }> {
+  const cfg = await getWorkerSmartAlertsConfig(env);
+  if (!params.bypassEnabledCheck && !cfg.enabled) {
+    return { dispatched: false, status: 'skipped' };
+  }
+
+  const dedupeKey = String(params.dedupeKey || '').trim();
+  if (dedupeKey && !params.skipCooldown && (await hasRecentWorkerAlertCooldown(env, dedupeKey, cfg.cooldown_minutes))) {
+    return { dispatched: false, skippedCooldown: true, status: 'skipped' };
+  }
+
+  const chatIds = parseWorkerAdminChatIds(cfg.admin_chat_id);
+  const fullTelegramText = `${params.title}\n\n${params.message}`;
+
+  let status: 'sent' | 'logged_only' | 'failed' = 'logged_only';
+  const errors: string[] = [];
+
+  if (cfg.bot_token && chatIds.length > 0) {
+    let anySucceeded = false;
+    for (const cid of chatIds) {
+      const res = await sendWorkerTelegramMessage(cfg.bot_token, cid, fullTelegramText);
+      if (res.ok) anySucceeded = true;
+      else if (res.error) errors.push(`${cid}: ${res.error}`);
+    }
+    status = anySucceeded ? 'sent' : 'failed';
+  }
+
+  if (cfg.in_app_admin_alerts_enabled) {
+    await createWorkerInAppAdminNotifications(env, params.title, params.message);
+  }
+
+  const errText = errors.join(' | ');
+  await recordWorkerSmartAlertLog(env, {
+    alert_type: params.alertType,
+    severity: params.severity,
+    target_channel: chatIds.length > 0 && cfg.bot_token ? 'telegram_admin' : 'in_app_admin',
+    provider_id: params.providerId ?? null,
+    order_id: params.orderId ?? null,
+    title: params.title,
+    message: params.message,
+    status,
+    error_text: errText,
+    dedupe_key: dedupeKey,
+  });
+
+  return {
+    dispatched: status === 'sent' || status === 'logged_only',
+    status,
+    ...(errText ? { error: errText } : {}),
+  };
+}
+
+async function sendWorkerSmartAlertTest(
+  env: Env,
+  overrideChatId?: string
+): Promise<{ ok: boolean; delivered_to: string[]; error?: string }> {
+  const cfg = await getWorkerSmartAlertsConfig(env);
+  if (!cfg.bot_token) {
+    return { ok: false, delivered_to: [], error: 'يرجى إدخال وحفظ توكن بوت تيليجرام أولاً' };
+  }
+  const chatIds = overrideChatId
+    ? parseWorkerAdminChatIds(overrideChatId)
+    : parseWorkerAdminChatIds(cfg.admin_chat_id);
+  if (chatIds.length === 0) {
+    return { ok: false, delivered_to: [], error: 'يرجى إدخال معرف محادثة الإدارة (Chat ID) بشكل صحيح' };
+  }
+
+  const storeRow = await env.DB.prepare("SELECT value FROM settings WHERE key = 'store_name' LIMIT 1").first<{
+    value: string;
+  }>();
+  const storeName = String(storeRow?.value || 'JOZEF CARD').trim() || 'JOZEF CARD';
+  const nowStr = new Date().toISOString().replace('T', ' ').slice(0, 19);
+  const title = `🔔 اختبار التنبيهات الذكية — ${storeName}`;
+  const message =
+    `✅ تم ربط نظام التنبيهات الذكية بنجاح!\n` +
+    `• تنبيه انخفاض رصيد المزودين: ${cfg.low_balance_enabled ? `مفعل (< $${cfg.low_balance_threshold_usd})` : 'معطل'}\n` +
+    `• تنبيه توقف أو أخطاء المزودين: ${cfg.provider_outage_enabled ? 'مفعل' : 'معطل'}\n` +
+    `• تنبيه الطلبات المعلقة: ${cfg.pending_orders_enabled ? `مفعل (> ${cfg.pending_orders_minutes} دقيقة)` : 'معطل'}\n` +
+    `• إشعارات العملاء عبر تيليجرام: ${cfg.customer_order_notify_enabled ? 'مفعل' : 'معطل'}\n` +
+    `🕒 ${nowStr} UTC`;
+
+  const delivered: string[] = [];
+  const errs: string[] = [];
+  for (const cid of chatIds) {
+    const r = await sendWorkerTelegramMessage(cfg.bot_token, cid, `${title}\n\n${message}`);
+    if (r.ok) delivered.push(cid);
+    else errs.push(`${cid}: ${r.error || 'send error'}`);
+  }
+
+  await recordWorkerSmartAlertLog(env, {
+    alert_type: 'test_alert',
+    severity: delivered.length > 0 ? 'success' : 'critical',
+    target_channel: 'telegram_admin',
+    title,
+    message,
+    status: delivered.length > 0 ? 'sent' : 'failed',
+    error_text: errs.join(' | '),
+    dedupe_key: '',
+  });
+
+  return {
+    ok: delivered.length > 0,
+    delivered_to: delivered,
+    ...(errs.length > 0 ? { error: errs.join(' | ') } : {}),
+  };
+}
+
+async function notifyWorkerLowProviderBalance(
+  env: Env,
+  params: {
+    providerId: number;
+    providerName: string;
+    balance: number;
+    currency?: string;
+  }
+): Promise<boolean> {
+  const cfg = await getWorkerSmartAlertsConfig(env);
+  if (!cfg.enabled || !cfg.low_balance_enabled) return false;
+  if (!Number.isFinite(params.balance) || params.balance >= cfg.low_balance_threshold_usd) {
+    return false;
+  }
+
+  const curr = String(params.currency || 'USD').trim() || 'USD';
+  const severity = params.balance <= Math.max(2, cfg.low_balance_threshold_usd * 0.25) ? 'critical' : 'warning';
+  const outcome = await dispatchWorkerAdminSmartAlert(env, {
+    alertType: 'provider_low_balance',
+    severity,
+    providerId: params.providerId,
+    dedupeKey: `low_bal_prov_${params.providerId}`,
+    title: `⚠️ تنبيه انخفاض رصيد المزود (${params.providerName})`,
+    message:
+      `انخفض رصيد حسابك لدى المزود الخارجي عن الحد المحدد.\n` +
+      `• المزود: ${params.providerName} (#${params.providerId})\n` +
+      `• الرصيد الحالي: ${params.balance.toFixed(2)} ${curr}\n` +
+      `• الحد الأدنى المضبوط: $${cfg.low_balance_threshold_usd.toFixed(2)}\n` +
+      `يرجى شحن رصيد المزود لتفادي توقف أو رفض الطلبات التلقائية.`,
+  });
+  return outcome.dispatched;
+}
+
+async function notifyWorkerProviderIssueAlert(
+  env: Env,
+  params: {
+    providerId: number;
+    providerName: string;
+    issueKind: 'outage' | 'rate_limit' | 'auth' | 'balance' | 'maintenance';
+    reason: string;
+    errorCode?: string;
+    orderCode?: string;
+    orderId?: number | null;
+  }
+): Promise<boolean> {
+  const cfg = await getWorkerSmartAlertsConfig(env);
+  if (!cfg.enabled || !cfg.provider_outage_enabled) return false;
+
+  const titleByKind: Record<typeof params.issueKind, string> = {
+    outage: `🚨 انقطاع أو خطأ اتصال بالمزود (${params.providerName})`,
+    rate_limit: `⏳ توقف مؤقت للمزود بسبب حد الطلبات (${params.providerName})`,
+    auth: `🔐 فشل مصادقة API للمزود (${params.providerName})`,
+    balance: `💸 رفض طلب بسبب نفاد رصيد المزود (${params.providerName})`,
+    maintenance: `🛠️ المزود في وضع الصيانة المؤقتة (${params.providerName})`,
+  };
+
+  const lines = [
+    `• المزود: ${params.providerName} (#${params.providerId})`,
+    ...(params.errorCode ? [`• رمز الخطأ: ${params.errorCode}`] : []),
+    ...(params.orderCode ? [`• الطلب المرتبط: ${params.orderCode}`] : []),
+    `• التفاصيل: ${String(params.reason || 'تعذر الوصول إلى المزود').slice(0, 600)}`,
+  ];
+
+  const outcome = await dispatchWorkerAdminSmartAlert(env, {
+    alertType: `provider_${params.issueKind}`,
+    severity: params.issueKind === 'rate_limit' ? 'warning' : 'critical',
+    providerId: params.providerId,
+    orderId: params.orderId ?? null,
+    dedupeKey: `prov_issue_${params.providerId}_${params.issueKind}`,
+    title: titleByKind[params.issueKind],
+    message: lines.join('\n'),
+  });
+  return outcome.dispatched;
+}
+
+function classifyWorkerProviderErrorIssueKind(
+  errorCode: string,
+  reasonText: string
+): 'outage' | 'rate_limit' | 'auth' | 'balance' | 'maintenance' {
+  const code = String(errorCode || '').trim();
+  const txt = String(reasonText || '').toLowerCase();
+  if (code === '100' || code === '402' || txt.includes('insufficient balance') || txt.includes('رصيد')) {
+    return 'balance';
+  }
+  if (code === '429' || code === '111' || txt.includes('rate limit') || txt.includes('too many') || txt.includes('try again after 1 minute')) {
+    return 'rate_limit';
+  }
+  if (['120', '121', '122', '123', '401', '403'].includes(code) || txt.includes('token') || txt.includes('unauthorized')) {
+    return 'auth';
+  }
+  if (code === '130' || txt.includes('maintenance') || txt.includes('صيانة')) {
+    return 'maintenance';
+  }
+  return 'outage';
+}
+
+async function checkAndNotifyWorkerPendingOrders(
+  env: Env,
+  options?: { skipCooldown?: boolean }
+): Promise<{ pendingCount: number; alerted: boolean }> {
+  const cfg = await getWorkerSmartAlertsConfig(env);
+  if (!cfg.enabled || !cfg.pending_orders_enabled) {
+    return { pendingCount: 0, alerted: false };
+  }
+
+  const mins = Math.max(1, Math.round(cfg.pending_orders_minutes || 5));
+  const staleRes = await env.DB.prepare(
+    `SELECT o.id, o.order_code, o.product_name_ar, o.product_name_en, o.status, o.total_price_usd, o.created_at,
+            u.username,
+            CAST((julianday('now') - julianday(o.created_at)) * 1440 AS INTEGER) as age_minutes
+     FROM orders o
+     LEFT JOIN users u ON u.id = o.user_id
+     WHERE o.status IN ('pending', 'processing')
+       AND o.created_at <= datetime('now', ?)
+     ORDER BY o.id ASC
+     LIMIT 25`
+  )
+    .bind(`-${mins} minutes`)
+    .all<{
+      id: number;
+      order_code: string;
+      product_name_ar: string;
+      product_name_en: string;
+      status: string;
+      total_price_usd: number;
+      created_at: string;
+      username: string | null;
+      age_minutes: number;
+    }>();
+
+  const staleRows = staleRes.results;
+  if (!staleRows.length) {
+    return { pendingCount: 0, alerted: false };
+  }
+
+  const totalStaleRow = await env.DB.prepare(
+    `SELECT COUNT(*) as cnt FROM orders
+     WHERE status IN ('pending', 'processing') AND created_at <= datetime('now', ?)`
+  )
+    .bind(`-${mins} minutes`)
+    .first<{ cnt: number }>();
+  const totalCount = Number(totalStaleRow?.cnt || staleRows.length);
+
+  const previewLines = staleRows.slice(0, 6).map((o) => {
+    const pName = o.product_name_ar || o.product_name_en || 'منتج';
+    const uName = o.username ? `@${o.username}` : 'عميل';
+    return `• #${o.order_code} — ${pName} (${uName}) · منذ ${Math.max(mins, Number(o.age_minutes || mins))} د`;
+  });
+  if (totalCount > previewLines.length) {
+    previewLines.push(`... و${totalCount - previewLines.length} طلبات أخرى معلقة.`);
+  }
+
+  const outcome = await dispatchWorkerAdminSmartAlert(env, {
+    alertType: 'pending_orders',
+    severity: totalCount >= 5 ? 'critical' : 'warning',
+    orderId: staleRows[0].id,
+    dedupeKey: 'pending_orders_queue',
+    skipCooldown: Boolean(options?.skipCooldown),
+    title: `⏰ تنبيه: يوجد ${totalCount} طلب معلق بانتظار التنفيذ`,
+    message:
+      `طلبات تجاوزت مهلة الانتظار (${mins} دقيقة) وما زالت قيد الانتظار/المعالجة:\n\n` +
+      previewLines.join('\n'),
+  });
+
+  return { pendingCount: totalCount, alerted: outcome.dispatched };
+}
+
+async function notifyWorkerCustomerOrderTelegram(env: Env, orderId: number): Promise<boolean> {
+  const cfg = await getWorkerSmartAlertsConfig(env);
+  if (!cfg.enabled || !cfg.customer_order_notify_enabled || !cfg.bot_token) {
+    return false;
+  }
+
+  const ord = await env.DB.prepare(
+    `SELECT o.id, o.user_id, o.order_code, o.product_name_ar, o.product_name_en,
+            o.quantity, o.total_price_usd, o.status, o.redeemed_code,
+            o.provider_extracted_reply, o.replay_api, o.admin_note,
+            u.telegram_chat_id, u.telegram_notify_enabled, u.full_name
+     FROM orders o
+     JOIN users u ON u.id = o.user_id
+     WHERE o.id = ?`
+  )
+    .bind(orderId)
+    .first<{
+      id: number;
+      user_id: number;
+      order_code: string;
+      product_name_ar: string;
+      product_name_en: string;
+      quantity: number;
+      total_price_usd: number;
+      status: string;
+      redeemed_code: string;
+      provider_extracted_reply: string;
+      replay_api: string;
+      admin_note: string;
+      telegram_chat_id: string;
+      telegram_notify_enabled: number;
+      full_name: string;
+    }>();
+
+  if (!ord) return false;
+  if (ord.status !== 'completed' && ord.status !== 'rejected') return false;
+  if (!ord.telegram_notify_enabled || !isValidWorkerTelegramChatId(ord.telegram_chat_id)) {
+    return false;
+  }
+
+  const dedupeKey = `cust_ord_${ord.id}_${ord.status}`;
+  const alreadySent = await env.DB.prepare(
+    "SELECT id FROM smart_alert_logs WHERE dedupe_key = ? AND status = 'sent' LIMIT 1"
+  )
+    .bind(dedupeKey)
+    .first<{ id: number }>();
+  if (alreadySent) return false;
+
+  const storeRow = await env.DB.prepare("SELECT value FROM settings WHERE key = 'store_name' LIMIT 1").first<{
+    value: string;
+  }>();
+  const storeName = String(storeRow?.value || 'JOZEF CARD').trim() || 'JOZEF CARD';
+
+  const productTitle = ord.product_name_ar || ord.product_name_en || 'طلب رقمي';
+  const replyPayload = String(
+    ord.redeemed_code || ord.provider_extracted_reply || ord.replay_api || ord.admin_note || ''
+  ).trim();
+
+  const headerLine =
+    ord.status === 'completed'
+      ? `✅ تم تنفيذ طلبك بنجاح — ${storeName}`
+      : `❌ تعذر تنفيذ طلبك — ${storeName}`;
+
+  const lines = [
+    headerLine,
+    '',
+    `• رقم الطلب: #${ord.order_code}`,
+    `• المنتج: ${productTitle}`,
+    `• الكمية: ${ord.quantity}`,
+    `• الإجمالي: $${Number(ord.total_price_usd || 0).toFixed(2)}`,
+  ];
+
+  if (ord.status === 'completed' && replyPayload) {
+    lines.push('', `🎁 النتيجة / الكود / الرد:`, replyPayload.slice(0, 2600));
+  } else if (ord.status === 'rejected') {
+    lines.push('', `💰 تم استرجاع المبلغ ($${Number(ord.total_price_usd || 0).toFixed(2)}) تلقائياً إلى محفظتك.`);
+    if (replyPayload) {
+      lines.push(`📝 السبب / الملاحظة: ${replyPayload.slice(0, 1000)}`);
+    }
+  }
+
+  const sendRes = await sendWorkerTelegramMessage(cfg.bot_token, ord.telegram_chat_id, lines.join('\n'));
+  await recordWorkerSmartAlertLog(env, {
+    alert_type: ord.status === 'completed' ? 'customer_order_completed' : 'customer_order_rejected',
+    severity: ord.status === 'completed' ? 'success' : 'warning',
+    target_channel: 'telegram_customer',
+    order_id: ord.id,
+    user_id: ord.user_id,
+    title: headerLine,
+    message: lines.join('\n'),
+    status: sendRes.ok ? 'sent' : 'failed',
+    error_text: sendRes.error || '',
+    dedupe_key: dedupeKey,
+  });
+
+  return sendRes.ok;
+}
+
+interface WorkerSmartAlertsScanSummary {
+  ran: boolean;
+  providersScanned: number;
+  lowBalanceAlerts: number;
+  outageAlerts: number;
+  pendingOrdersCount: number;
+  pendingAlertTriggered: boolean;
+}
+
+async function runWorkerSmartAlertsPeriodicCheck(
+  env: Env,
+  options?: { force?: boolean }
+): Promise<WorkerSmartAlertsScanSummary> {
+  const cfg = await getWorkerSmartAlertsConfig(env);
+  const force = Boolean(options?.force);
+
+  if (!cfg.enabled && !force) {
+    return {
+      ran: false,
+      providersScanned: 0,
+      lowBalanceAlerts: 0,
+      outageAlerts: 0,
+      pendingOrdersCount: 0,
+      pendingAlertTriggered: false,
+    };
+  }
+
+  const nowMs = Date.now();
+  if (!force && nowMs - workerLastPeriodicSmartScanMs < 90_000) {
+    return {
+      ran: false,
+      providersScanned: 0,
+      lowBalanceAlerts: 0,
+      outageAlerts: 0,
+      pendingOrdersCount: 0,
+      pendingAlertTriggered: false,
+    };
+  }
+  workerLastPeriodicSmartScanMs = nowMs;
+
+  let providersScanned = 0;
+  let lowBalanceAlerts = 0;
+  let outageAlerts = 0;
+
+  const provRes = await env.DB.prepare('SELECT * FROM providers WHERE is_active = 1 ORDER BY id ASC').all<{
+    id: number;
+    name: string;
+    api_url: string;
+    api_token: string;
+    provider_type?: string;
+    auth_type?: string;
+    auth_config_json?: string;
+    last_profile_json?: string;
+    last_profile_at?: string;
+  }>();
+
+  for (const prov of provRes.results) {
+    if (isDummyWorkerProvider(prov) || !isSafeWorkerExternalApiUrl(prov.api_url)) continue;
+    providersScanned += 1;
+
+    let profile: Record<string, unknown> | null = null;
+    try {
+      if (prov.last_profile_json) {
+        profile = JSON.parse(prov.last_profile_json) as Record<string, unknown>;
+      }
+    } catch {
+      profile = null;
+    }
+
+    const lastAtMs = prov.last_profile_at
+      ? Date.parse(`${prov.last_profile_at.replace(' ', 'T')}Z`)
+      : NaN;
+    const staleWindowMs = force ? 60_000 : 10 * 60 * 1000;
+    const isStale = !profile || !Number.isFinite(lastAtMs) || nowMs - lastAtMs > staleWindowMs;
+
+    if (isStale && hasWorkerProviderAuthCredentials(prov)) {
+      const nowTs = new Date().toISOString().replace('T', ' ').slice(0, 19);
+      try {
+        const res = await fetchAndAutoConfigureWorkerProviderProfile(prov, {
+          forceAutoDetect: prov.provider_type === 'auto',
+        });
+        profile = res.profile as unknown as Record<string, unknown>;
+        await env.DB.prepare('UPDATE providers SET last_profile_json = ?, last_profile_at = ? WHERE id = ?')
+          .bind(JSON.stringify(res.profile), res.profile.fetched_at || nowTs, prov.id)
+          .run()
+          .catch(() => null);
+      } catch (err) {
+        const msg = (err as Error)?.message || 'تعذر الاتصال بالمزود';
+        const kind = isProviderRateLimitError(err)
+          ? 'rate_limit'
+          : classifyWorkerProviderErrorIssueKind('', msg);
+        const failedProfile = {
+          status: 'ERROR',
+          balance: null,
+          currency: '',
+          user_display: '',
+          email: '',
+          raw_user: null,
+          fetched_at: nowTs,
+          ok: false,
+          error: msg,
+        };
+        profile = failedProfile;
+        await env.DB.prepare('UPDATE providers SET last_profile_json = ?, last_profile_at = ? WHERE id = ?')
+          .bind(JSON.stringify(failedProfile), nowTs, prov.id)
+          .run()
+          .catch(() => null);
+        if (
+          await notifyWorkerProviderIssueAlert(env, {
+            providerId: prov.id,
+            providerName: prov.name,
+            issueKind: kind,
+            reason: msg,
+          })
+        ) {
+          outageAlerts += 1;
+        }
+        continue;
+      }
+    }
+
+    if (profile) {
+      if (profile.ok === false) {
+        const errMsg = String(profile.error || 'حالة المزود غير متصلة');
+        const kind = classifyWorkerProviderErrorIssueKind('', errMsg);
+        if (
+          await notifyWorkerProviderIssueAlert(env, {
+            providerId: prov.id,
+            providerName: prov.name,
+            issueKind: kind,
+            reason: errMsg,
+          })
+        ) {
+          outageAlerts += 1;
+        }
+      } else if (profile.balance !== null && profile.balance !== undefined) {
+        const bal = Number(profile.balance);
+        if (Number.isFinite(bal) && bal < cfg.low_balance_threshold_usd) {
+          if (
+            await notifyWorkerLowProviderBalance(env, {
+              providerId: prov.id,
+              providerName: prov.name,
+              balance: bal,
+              currency: String(profile.currency || 'USD'),
+            })
+          ) {
+            lowBalanceAlerts += 1;
+          }
+        }
+      }
+    }
+  }
+
+  const pendingCheck = await checkAndNotifyWorkerPendingOrders(env, { skipCooldown: force });
+
+  return {
+    ran: true,
+    providersScanned,
+    lowBalanceAlerts,
+    outageAlerts,
+    pendingOrdersCount: pendingCheck.pendingCount,
+    pendingAlertTriggered: pendingCheck.alerted,
+  };
+}
+
+async function getOrCreateWorkerUserTelegramLinkToken(env: Env, userId: number): Promise<string> {
+  const row = await env.DB.prepare('SELECT telegram_link_token FROM users WHERE id = ?')
+    .bind(userId)
+    .first<{ telegram_link_token: string }>();
+  const existing = String(row?.telegram_link_token || '').trim();
+  if (existing && /^[a-f0-9]{16,48}$/i.test(existing)) {
+    return existing;
+  }
+  const fresh = randomHex(12);
+  await env.DB.prepare('UPDATE users SET telegram_link_token = ? WHERE id = ?').bind(fresh, userId).run();
+  return fresh;
+}
+
+async function syncWorkerUserTelegramLinkFromUpdates(
+  env: Env,
+  userId: number
+): Promise<{ linked: boolean; chat_id?: string; username?: string; error?: string }> {
+  const cfg = await getWorkerSmartAlertsConfig(env);
+  if (!cfg.bot_token) {
+    return { linked: false, error: 'لم يتم إعداد بوت تيليجرام من قبل الإدارة بعد' };
+  }
+
+  const userRow = await env.DB.prepare(
+    'SELECT id, telegram_link_token, telegram_chat_id, telegram_username FROM users WHERE id = ?'
+  )
+    .bind(userId)
+    .first<{
+      id: number;
+      telegram_link_token: string;
+      telegram_chat_id: string;
+      telegram_username: string;
+    }>();
+
+  if (!userRow) return { linked: false, error: 'الحساب غير موجود' };
+  const token = String(userRow.telegram_link_token || '').trim();
+  if (!token) {
+    return { linked: false, error: 'يرجى توليد رابط الربط وفتحه في تيليجرام أولاً' };
+  }
+
+  try {
+    const tgUrl = `${WORKER_TELEGRAM_API_ORIGIN}/bot${encodeURIComponent(cfg.bot_token)}/getUpdates?limit=100`;
+    const res = await fetchWithWorkerTimeout(tgUrl, { method: 'GET' }, 8000);
+    const data = (await res.json().catch(() => ({}))) as {
+      ok?: boolean;
+      description?: string;
+      result?: Array<{
+        message?: {
+          text?: string;
+          chat?: { id?: number | string };
+          from?: { username?: string };
+        };
+      }>;
+    };
+    if (!res.ok || !data?.ok || !Array.isArray(data.result)) {
+      return {
+        linked: false,
+        error: data?.description || 'تعذر قراءة تحديثات البوت من تيليجرام',
+      };
+    }
+
+    const expectedNeedle = `link_${token}`;
+    for (let i = data.result.length - 1; i >= 0; i -= 1) {
+      const msg = data.result[i]?.message;
+      const text = String(msg?.text || '').trim();
+      const chatId = msg?.chat?.id !== undefined ? String(msg.chat.id).trim() : '';
+      if (text.includes(expectedNeedle) && isValidWorkerTelegramChatId(chatId)) {
+        const tgUsername = sanitizeWorkerBotUsername(msg?.from?.username || '');
+        await env.DB.prepare(
+          `UPDATE users
+           SET telegram_chat_id = ?, telegram_username = ?, telegram_link_token = '', telegram_notify_enabled = 1
+           WHERE id = ?`
+        )
+          .bind(chatId, tgUsername, userId)
+          .run();
+
+        await sendWorkerTelegramMessage(
+          cfg.bot_token,
+          chatId,
+          '✅ تم ربط حسابك في JOZEF CARD بنجاح! ستصلك إشعارات حالة طلباتك هنا فورياً.'
+        );
+        return { linked: true, chat_id: chatId, username: tgUsername };
+      }
+    }
+
+    return {
+      linked: false,
+      error: 'لم يتم العثور على رسالة الربط بعد. افتح رابط البوت واضغط Start ثم أعد المحاولة.',
+    };
+  } catch (err) {
+    return { linked: false, error: (err as Error)?.message || 'تعذر الاتصال بتيليجرام' };
+  }
+}
+
+async function getWorkerSmartAlertsSummaryStats(env: Env) {
+  const cfg = await getWorkerSmartAlertsConfig(env);
+  const mins = Math.max(1, Math.round(cfg.pending_orders_minutes || 5));
+  const [sentRow, failedRow, staleRow] = await Promise.all([
+    env.DB.prepare(
+      "SELECT COUNT(*) as cnt FROM smart_alert_logs WHERE status = 'sent' AND created_at >= datetime('now', '-24 hours')"
+    ).first<{ cnt: number }>(),
+    env.DB.prepare(
+      "SELECT COUNT(*) as cnt FROM smart_alert_logs WHERE status = 'failed' AND created_at >= datetime('now', '-24 hours')"
+    ).first<{ cnt: number }>(),
+    env.DB.prepare(
+      `SELECT COUNT(*) as cnt FROM orders
+       WHERE status IN ('pending', 'processing') AND created_at <= datetime('now', ?)`
+    )
+      .bind(`-${mins} minutes`)
+      .first<{ cnt: number }>(),
+  ]);
+
+  return {
+    sent_24h: Number(sentRow?.cnt || 0),
+    failed_24h: Number(failedRow?.cnt || 0),
+    stale_pending_orders: Number(staleRow?.cnt || 0),
+  };
+}
+
+async function listWorkerSmartAlertLogs(env: Env, limit = 60): Promise<WorkerSmartAlertLogRow[]> {
+  const safeLimit = Math.max(1, Math.min(200, Math.floor(limit)));
+  const res = await env.DB.prepare('SELECT * FROM smart_alert_logs ORDER BY id DESC LIMIT ?')
+    .bind(safeLimit)
+    .all<WorkerSmartAlertLogRow>();
+  return res.results;
+}
+
+// ==================== AUTO-DEPOSIT SANDBOX & DRY-RUN ENGINE ====================
+const WORKER_AUTO_DEPOSIT_SANDBOX_SETTINGS_KEY = 'auto_deposit_sandbox_json';
+
+interface WorkerSamTransaction {
+  id: string;
+  transactionRef: string;
+  amount: number;
+  currency: string;
+  direction: string;
+  type: string;
+  counterparty: string;
+  description: string;
+  status: string;
+  occurredAt?: string;
+  raw: Record<string, unknown>;
+}
+
+interface WorkerAutoDepositSandboxConfig {
+  enabled: boolean;
+  updated_at: string;
+}
+
+interface WorkerAutoDepositAuditSnapshot {
+  balanceBefore: number;
+  balanceAfter: number;
+  realBalanceBefore: number;
+  realBalanceAfter: number;
+  grossAmountUsd: number;
+  localAmount: number;
+  currency: string;
+  rateUsed: number;
+  feePercent: number;
+  feeAmountUsd: number;
+  netAmountUsd: number;
+  discountAppliedUsd: number;
+  totalCreditUsd: number;
+}
+
+interface WorkerAutoDepositVerifyResult {
+  ok: boolean;
+  status: number;
+  verified?: boolean;
+  code: string;
+  message: string;
+  reasonText?: string;
+  isTest: boolean;
+  deposit?: Record<string, unknown> | null;
+  transaction?: Record<string, unknown> | null;
+  user?: Awaited<ReturnType<typeof sanitizeWorkerUser>> | null;
+  audit: WorkerAutoDepositAuditSnapshot;
+  inspection?: {
+    reasonCode: string;
+    reasonText: string;
+    txCount: number;
+  };
+}
+
+interface WorkerSandboxSuiteStepResult {
+  id: string;
+  name_ar: string;
+  name_en: string;
+  passed: boolean;
+  duration_ms: number;
+  inputs: Record<string, unknown>;
+  audit: WorkerAutoDepositAuditSnapshot;
+  reason: string;
+  assertions: Array<{ label: string; passed: boolean; expected?: string; actual?: string }>;
+}
+
+interface WorkerSandboxSuiteReport {
+  run_id: number;
+  passed: boolean;
+  provider: string;
+  method_id: number | null;
+  method_name: string;
+  target_user_id: number;
+  target_username: string;
+  overall_status: 'passed' | 'failed';
+  passed_count: number;
+  failed_count: number;
+  duration_ms: number;
+  created_at: string;
+  steps: WorkerSandboxSuiteStepResult[];
+}
+
+type WorkerIncomingTxFetcher = (params: {
+  token: string;
+  provider: string;
+  identifier: string;
+  direction?: 'in' | 'out' | 'all';
+}) => Promise<WorkerSamTransaction[]>;
+
+function isWorkerSimulationLockedInEnv(env: Env): boolean {
+  const raw = String(env.AUTO_DEPOSIT_SIMULATION_LOCKED || '').trim().toLowerCase();
+  return raw === '1' || raw === 'true' || raw === 'yes';
+}
+
+function isWorkerEnvForceSimulationEnabled(env: Env): boolean {
+  const raw = String(env.AUTO_DEPOSIT_SIMULATION_MODE || '').trim().toLowerCase();
+  return raw === '1' || raw === 'true' || raw === 'yes';
+}
+
+async function getWorkerAutoDepositSandboxConfig(env: Env): Promise<
+  WorkerAutoDepositSandboxConfig & {
+    env_forced: boolean;
+    env_locked: boolean;
+    is_production: boolean;
+  }
+> {
+  const row = await env.DB.prepare('SELECT value FROM settings WHERE key = ?')
+    .bind(WORKER_AUTO_DEPOSIT_SANDBOX_SETTINGS_KEY)
+    .first<{ value: string }>();
+
+  let storedEnabled = false;
+  let updatedAt = '';
+  if (row?.value) {
+    try {
+      const parsed = JSON.parse(row.value) as Partial<WorkerAutoDepositSandboxConfig>;
+      storedEnabled = Boolean(parsed.enabled);
+      updatedAt = String(parsed.updated_at || '');
+    } catch {
+      storedEnabled = false;
+    }
+  }
+
+  const envForced = isWorkerEnvForceSimulationEnabled(env);
+  const envLocked = isWorkerSimulationLockedInEnv(env);
+  const isProd = String(env.NODE_ENV || '').trim().toLowerCase() === 'production';
+
+  return {
+    enabled: envForced || (!envLocked && storedEnabled),
+    updated_at: updatedAt,
+    env_forced: envForced,
+    env_locked: envLocked,
+    is_production: isProd,
+  };
+}
+
+async function saveWorkerAutoDepositSandboxConfig(env: Env, enabled: boolean) {
+  if (enabled && isWorkerSimulationLockedInEnv(env)) {
+    throw new Error('وضع المحاكاة مقفل عبر متغير البيئة AUTO_DEPOSIT_SIMULATION_LOCKED');
+  }
+  const next: WorkerAutoDepositSandboxConfig = {
+    enabled: Boolean(enabled),
+    updated_at: new Date().toISOString(),
+  };
+  await env.DB.prepare(
+    'INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value'
+  )
+    .bind(WORKER_AUTO_DEPOSIT_SANDBOX_SETTINGS_KEY, JSON.stringify(next))
+    .run();
+  return getWorkerAutoDepositSandboxConfig(env);
+}
+
+async function readWorkerUserBalances(
+  env: Env,
+  userId: number
+): Promise<{ balanceUsd: number; sandboxBalanceUsd: number }> {
+  const row = await env.DB.prepare(
+    'SELECT balance_usd, COALESCE(sandbox_balance_usd, 0) as sandbox_balance_usd FROM users WHERE id = ?'
+  )
+    .bind(userId)
+    .first<{ balance_usd?: number; sandbox_balance_usd?: number }>();
+  return {
+    balanceUsd: roundWorkerDecimal(Number(row?.balance_usd || 0), 4),
+    sandboxBalanceUsd: roundWorkerDecimal(Number(row?.sandbox_balance_usd || 0), 4),
+  };
+}
+
+async function processWorkerAutoDepositTransactionVerification(
+  env: Env,
+  params: {
+    userId: number;
+    methodRow: Record<string, unknown> | null;
+    referenceCodeRaw: unknown;
+    localAmountInput?: unknown;
+    usdAmountInput?: unknown;
+    currencyCodeInput?: unknown;
+    customFields?: Record<string, unknown>;
+    note?: string;
+    proofUrl?: string;
+    routeTag?: string;
+    dryRun?: boolean;
+    sandboxTransactions?: WorkerSamTransaction[];
+    incomingTransactionsFetcher?: WorkerIncomingTxFetcher;
+  }
+): Promise<WorkerAutoDepositVerifyResult> {
+  const dryRun = Boolean(params.dryRun);
+  const routeTag = params.routeTag || (dryRun ? 'SANDBOX /auto-deposit' : 'POST /api/deposits/verify');
+  const methodRow = params.methodRow;
+  const methodId = Number(methodRow?.id || 0);
+  const initialBalances = await readWorkerUserBalances(env, params.userId);
+
+  const emptyAudit = (partial?: Partial<WorkerAutoDepositAuditSnapshot>): WorkerAutoDepositAuditSnapshot => ({
+    balanceBefore: dryRun ? initialBalances.sandboxBalanceUsd : initialBalances.balanceUsd,
+    balanceAfter: dryRun ? initialBalances.sandboxBalanceUsd : initialBalances.balanceUsd,
+    realBalanceBefore: initialBalances.balanceUsd,
+    realBalanceAfter: initialBalances.balanceUsd,
+    grossAmountUsd: 0,
+    localAmount: 0,
+    currency: String(methodRow?.currency_code || params.currencyCodeInput || 'USD').trim().toUpperCase() || 'USD',
+    rateUsed: 1,
+    feePercent: roundWorkerDecimal(parseWorkerDecimal(methodRow?.fee_percent ?? 0), 4),
+    feeAmountUsd: 0,
+    netAmountUsd: 0,
+    discountAppliedUsd: 0,
+    totalCreditUsd: 0,
+    ...partial,
+  });
+
+  if (methodRow && Number(methodRow.is_active ?? 1) !== 1) {
+    return {
+      ok: false,
+      status: 400,
+      code: 'METHOD_INACTIVE',
+      message: 'وسيلة الإيداع غير متاحة حالياً',
+      reasonText: 'وسيلة الإيداع معطّلة (is_active = 0)',
+      isTest: dryRun,
+      audit: emptyAudit(),
+    };
+  }
+
+  if (methodRow && String(methodRow.sam_verify_mode || 'both').trim().toLowerCase() === 'invoice') {
+    return {
+      ok: false,
+      status: 400,
+      code: 'INVOICE_ONLY_METHOD',
+      message: 'هذه الوسيلة مخصصة للدفع عبر رابط الفاتورة فقط',
+      reasonText: 'sam_verify_mode = invoice لا يقبل التحقق برقم العملية',
+      isTest: dryRun,
+      audit: emptyAudit(),
+    };
+  }
+
+  const referenceCode = normalizeWorkerSamTransactionRef(params.referenceCodeRaw).slice(0, 120);
+  if (!referenceCode) {
+    return {
+      ok: false,
+      status: 400,
+      code: 'MISSING_REFERENCE',
+      message: 'يرجى إدخال رقم العملية / المرجع للتحقق',
+      reasonText: 'رقم العملية / المرجع فارغ',
+      isTest: dryRun,
+      audit: emptyAudit(),
+    };
+  }
+
+  const depositCurrency =
+    String(methodRow?.currency_code || params.currencyCodeInput || 'USD')
+      .trim()
+      .toUpperCase() || 'USD';
+  const rateUsed = await resolveWorkerCurrencyRate(env, depositCurrency);
+
+  const rawLocal = params.localAmountInput !== undefined ? parseWorkerDecimal(params.localAmountInput) : 0;
+  const rawUsd = params.usdAmountInput !== undefined ? parseWorkerDecimal(params.usdAmountInput) : 0;
+
+  let localAmount = 0;
+  let grossAmountUsd = 0;
+  if (Number.isFinite(rawLocal) && rawLocal > 0) {
+    localAmount = roundWorkerDecimal(rawLocal, 4);
+    grossAmountUsd = roundWorkerDecimal(localAmount / rateUsed, 4);
+  } else if (Number.isFinite(rawUsd) && rawUsd > 0) {
+    grossAmountUsd = roundWorkerDecimal(rawUsd, 4);
+    localAmount = roundWorkerDecimal(grossAmountUsd * rateUsed, 4);
+  }
+
+  if (!Number.isFinite(localAmount) || localAmount <= 0 || !Number.isFinite(grossAmountUsd) || grossAmountUsd <= 0) {
+    return {
+      ok: false,
+      status: 400,
+      code: 'INVALID_AMOUNT',
+      message: 'يرجى إدخال المبلغ المحوّل بشكل صحيح',
+      reasonText: 'المبلغ المحوّل يجب أن يكون أكبر من صفر',
+      isTest: dryRun,
+      audit: emptyAudit({ currency: depositCurrency, rateUsed }),
+    };
+  }
+
+  const minAmt = methodRow ? Number(methodRow.min_amount_usd || 0.01) : 0.01;
+  const maxAmt = methodRow ? Math.max(minAmt, Number(methodRow.max_amount_usd || 50000)) : 50000;
+  if (grossAmountUsd < minAmt || grossAmountUsd > maxAmt) {
+    return {
+      ok: false,
+      status: 400,
+      code: 'AMOUNT_OUT_OF_RANGE',
+      message: `المبلغ المقابل بالدولار يجب أن يكون بين $${minAmt} و $${maxAmt}`,
+      reasonText: `المبلغ المكافئ ($${grossAmountUsd}) خارج النطاق المسموح ($${minAmt} – $${maxAmt})`,
+      isTest: dryRun,
+      audit: emptyAudit({ currency: depositCurrency, rateUsed, localAmount, grossAmountUsd }),
+    };
+  }
+
+  const customFieldsRaw =
+    params.customFields && typeof params.customFields === 'object' ? params.customFields : {};
+  const cleanedCustomFields: Record<string, string> = {};
+
+  if (methodRow) {
+    let reqFields: Array<{ key?: string; label?: string; type?: string; required?: boolean }> = [];
+    try {
+      const parsed = JSON.parse(String(methodRow.required_fields_json || '[]'));
+      if (Array.isArray(parsed)) reqFields = parsed;
+    } catch {
+      reqFields = [];
+    }
+    for (const f of reqFields) {
+      const fKey = String(f.key || f.label || '').trim();
+      const fLabel = String(f.label || f.key || '').trim();
+      if (!fKey && !fLabel) continue;
+      const rawVal =
+        customFieldsRaw[fLabel] !== undefined
+          ? customFieldsRaw[fLabel]
+          : customFieldsRaw[fKey] !== undefined
+            ? customFieldsRaw[fKey]
+            : '';
+      const valStr = String(rawVal ?? '').trim().slice(0, 600);
+      if (f.required !== false && !valStr) {
+        return {
+          ok: false,
+          status: 400,
+          code: 'MISSING_REQUIRED_FIELD',
+          message: `يرجى تعبئة الحقل المطلوب: ${fLabel || fKey}`,
+          reasonText: `الحقل المطلوب مفقود: ${fLabel || fKey}`,
+          isTest: dryRun,
+          audit: emptyAudit({ currency: depositCurrency, rateUsed, localAmount, grossAmountUsd }),
+        };
+      }
+      if (valStr && String(f.type || '').toLowerCase() === 'image' && !isSafeWorkerImageOrDataUrl(valStr)) {
+        return {
+          ok: false,
+          status: 400,
+          code: 'INVALID_FIELD_IMAGE',
+          message: `رابط الصورة للحقل (${fLabel || fKey}) غير صالح`,
+          reasonText: `صيغة صورة الحقل (${fLabel || fKey}) غير صالحة`,
+          isTest: dryRun,
+          audit: emptyAudit({ currency: depositCurrency, rateUsed, localAmount, grossAmountUsd }),
+        };
+      }
+      if (valStr) {
+        cleanedCustomFields[fLabel || fKey] = valStr;
+      }
+    }
+  }
+  for (const [k, v] of Object.entries(customFieldsRaw)) {
+    const cleanKey = String(k || '').trim().slice(0, 120);
+    const cleanVal = String(v ?? '').trim().slice(0, 600);
+    if (cleanKey && cleanVal && !Object.prototype.hasOwnProperty.call(cleanedCustomFields, cleanKey)) {
+      cleanedCustomFields[cleanKey] = cleanVal;
+    }
+  }
+
+  const commission = calculateWorkerDepositCommission({
+    grossAmountUsd,
+    feePercent: parseWorkerDecimal(methodRow?.fee_percent ?? 0),
+    discountEnabled: Number(methodRow?.discount_enabled ?? 0),
+    discountPercent: parseWorkerDecimal(methodRow?.discount_percent ?? 0),
+  });
+
+  const baseAudit = emptyAudit({
+    currency: depositCurrency,
+    rateUsed,
+    localAmount,
+    grossAmountUsd: commission.grossAmountUsd,
+    feePercent: commission.feePercent,
+    feeAmountUsd: commission.feeAmountUsd,
+    netAmountUsd: commission.netAmountUsd,
+    discountAppliedUsd: commission.discountAppliedUsd,
+    totalCreditUsd: commission.totalCreditUsd,
+  });
+
+  if (commission.netAmountUsd <= 0) {
+    return {
+      ok: false,
+      status: 400,
+      code: 'NET_AMOUNT_NON_POSITIVE',
+      message: 'صافي المبلغ بعد احتساب العمولة يجب أن يكون أكبر من صفر',
+      reasonText: 'صافي المبلغ بعد خصم العمولة يساوي صفراً أو أقل',
+      isTest: dryRun,
+      audit: baseAudit,
+    };
+  }
+
+  const creds = await resolveWorkerSamCredentials(env, methodRow);
+  const effectiveToken = creds.token || (dryRun ? 'SANDBOX_DRY_RUN_TOKEN' : '');
+  const effectiveWalletId = creds.walletId || (dryRun ? `sandbox-${creds.provider}-wallet` : '');
+
+  if (await hasExistingWorkerVerifiedDeposit(env, { referenceCode, methodId, isTest: dryRun })) {
+    recordWorkerSamVerifyDiagnostic({
+      route: routeTag,
+      provider: creds.provider,
+      identifier: effectiveWalletId,
+      methodId,
+      transactionRef: referenceCode,
+      expectedAmount: localAmount,
+      expectedCurrency: depositCurrency,
+      outcome: 'duplicate',
+      reasonCode: 'ALREADY_VERIFIED',
+      reasonText: `رقم العملية ${referenceCode} مستخدم ومقفل مسبقاً في verified_deposit_transactions${dryRun ? ' [SANDBOX]' : ''}`,
+    });
+    return {
+      ok: false,
+      status: 409,
+      code: 'ALREADY_VERIFIED',
+      message: 'تم التحقق من رقم العملية هذا واستخدامه مسبقاً',
+      reasonText: `منع التكرار (Idempotency): رقم العملية ${referenceCode} مقفل ومُعتمد مسبقاً`,
+      isTest: dryRun,
+      audit: baseAudit,
+    };
+  }
+
+  if (!dryRun && (!effectiveToken || !effectiveWalletId)) {
+    recordWorkerSamVerifyDiagnostic({
+      route: routeTag,
+      provider: creds.provider,
+      identifier: creds.walletId,
+      methodId,
+      transactionRef: referenceCode,
+      expectedAmount: localAmount,
+      expectedCurrency: depositCurrency,
+      outcome: 'error',
+      reasonCode: 'MISSING_CREDENTIALS',
+      reasonText: !creds.token
+        ? 'رمز Sam API Token غير مهيأ لهذه الوسيلة أو في الإعدادات'
+        : 'معرف محفظة Sam API غير مهيأ لهذه الوسيلة',
+    });
+    return {
+      ok: false,
+      status: 400,
+      code: 'MISSING_CREDENTIALS',
+      message: WORKER_PUBLIC_DEPOSIT_NOT_FOUND_AR,
+      reasonText: 'بيانات ربط Sam API مفقودة في الوسيلة',
+      isTest: false,
+      audit: baseAudit,
+    };
+  }
+
+  const fetcher: WorkerIncomingTxFetcher =
+    params.incomingTransactionsFetcher ||
+    (dryRun
+      ? async () => (Array.isArray(params.sandboxTransactions) ? params.sandboxTransactions : [])
+      : fetchWorkerSamIncomingTransactions);
+
+  try {
+    const txs = await fetcher({
+      token: effectiveToken,
+      provider: creds.provider,
+      identifier: effectiveWalletId,
+      direction: 'in',
+    });
+
+    const inspection = inspectWorkerSamTransactionMatch(txs, referenceCode, localAmount, depositCurrency);
+    if (!inspection.matched) {
+      recordWorkerSamVerifyDiagnostic({
+        route: routeTag,
+        provider: creds.provider,
+        identifier: effectiveWalletId,
+        methodId,
+        transactionRef: referenceCode,
+        expectedAmount: localAmount,
+        expectedCurrency: depositCurrency,
+        outcome: 'failed',
+        reasonCode: inspection.reasonCode,
+        reasonText: `${inspection.reasonText}${dryRun ? ' [SANDBOX]' : ''}`,
+        txCount: inspection.txCount,
+      });
+      return {
+        ok: false,
+        status: 400,
+        code: inspection.reasonCode,
+        message: WORKER_PUBLIC_DEPOSIT_NOT_FOUND_AR,
+        reasonText: inspection.reasonText,
+        isTest: dryRun,
+        audit: baseAudit,
+        inspection: {
+          reasonCode: inspection.reasonCode,
+          reasonText: inspection.reasonText,
+          txCount: inspection.txCount,
+        },
+      };
+    }
+
+    const matched = inspection.matched;
+    const finalTxId =
+      normalizeWorkerSamTransactionRef(matched.id || matched.transactionRef || referenceCode) || referenceCode;
+
+    if (await hasExistingWorkerVerifiedDeposit(env, { referenceCode, samTxId: finalTxId, methodId, isTest: dryRun })) {
+      recordWorkerSamVerifyDiagnostic({
+        route: routeTag,
+        provider: creds.provider,
+        identifier: effectiveWalletId,
+        methodId,
+        transactionRef: referenceCode,
+        expectedAmount: localAmount,
+        expectedCurrency: depositCurrency,
+        outcome: 'duplicate',
+        reasonCode: 'ALREADY_VERIFIED',
+        reasonText: `الحوالة ${finalTxId} مستخدمة ومقفلة مسبقاً${dryRun ? ' [SANDBOX]' : ''}`,
+        txCount: inspection.txCount,
+      });
+      return {
+        ok: false,
+        status: 409,
+        code: 'ALREADY_VERIFIED',
+        message: 'تم التحقق من هذه الحوالة وإيداع قيمتها مسبقاً',
+        reasonText: `الحوالة ${finalTxId} مقفلة ومعتمدة مسبقاً`,
+        isTest: dryRun,
+        audit: baseAudit,
+      };
+    }
+
+    const paymentMethodName = String(
+      methodRow?.name_ar || methodRow?.name_en || (creds.provider === 'syriatel' ? 'سيرياتيل كاش' : 'شام كاش')
+    )
+      .trim()
+      .slice(0, 120);
+    const customFieldsJson = JSON.stringify(cleanedCustomFields);
+    const proofUrl = String(params.proofUrl || '').trim();
+    const noteText =
+      String(params.note || '').trim().slice(0, 300) ||
+      (dryRun ? 'محاكاة إيداع تلقائي تجريبي (Sandbox)' : 'تحقق تلقائي فوري من الحوالة');
+    const totalCreditUsd = commission.totalCreditUsd;
+    const dbMethodIdOrNull = methodId > 0 ? methodId : null;
+    if (methodId > 0) {
+      await syncWorkerPaymentToDepositMethod(env, methodId);
+    }
+    const samStatusValue = dryRun ? 'sandbox_paid' : 'paid';
+    const isTestInt = dryRun ? 1 : 0;
+
+    const beforeInsideBatch = await readWorkerUserBalances(env, params.userId);
+
+    const balanceStmt = dryRun
+      ? env.DB.prepare(
+          'UPDATE users SET sandbox_balance_usd = ROUND(COALESCE(sandbox_balance_usd, 0) + ?, 4) WHERE id = ?'
+        ).bind(totalCreditUsd, params.userId)
+      : env.DB.prepare(
+          `UPDATE users
+           SET
+             balance_usd = ROUND(balance_usd + MAX(0.0, ?1 - MIN(MAX(0.0, COALESCE(debit_balance_usd, 0)), ?1)), 4),
+             debit_balance_usd = ROUND(MAX(0.0, COALESCE(debit_balance_usd, 0) - MIN(MAX(0.0, COALESCE(debit_balance_usd, 0)), ?1)), 4)
+           WHERE id = ?2`
+        ).bind(totalCreditUsd, params.userId);
+
+    await env.DB.batch([
+      env.DB.prepare(
+        `INSERT INTO verified_deposit_transactions (
+          transaction_ref, sam_tx_id, deposit_method_id, user_id, deposit_id,
+          original_amount, currency, fee_percent, fee_amount_usd, net_amount_usd, status, is_test
+        ) VALUES (?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, 'verified', ?)`
+      ).bind(
+        referenceCode,
+        finalTxId,
+        methodId,
+        params.userId,
+        localAmount,
+        depositCurrency,
+        commission.feePercent,
+        commission.feeAmountUsd,
+        commission.netAmountUsd,
+        isTestInt
+      ),
+      env.DB.prepare(
+        `INSERT INTO deposits (
+          user_id, deposit_method_id, payment_method, amount_usd, fee_percent, fee_amount_usd,
+          gross_amount_usd, deposit_currency, local_amount, exchange_rate_used, sam_tx_id, sam_status,
+          reference_code, note, proof_url, custom_fields_json, discount_applied_usd, status, is_test, reviewed_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'approved', ?, datetime('now'))`
+      ).bind(
+        params.userId,
+        dbMethodIdOrNull,
+        paymentMethodName,
+        commission.netAmountUsd,
+        commission.feePercent,
+        commission.feeAmountUsd,
+        commission.grossAmountUsd,
+        depositCurrency,
+        localAmount,
+        rateUsed,
+        finalTxId,
+        samStatusValue,
+        referenceCode,
+        noteText,
+        proofUrl,
+        customFieldsJson,
+        commission.discountAppliedUsd,
+        isTestInt
+      ),
+      env.DB.prepare(
+        `INSERT INTO wallet_transactions (
+          user_id, type, amount_usd, fee_percent, fee_amount_usd, gross_amount_usd,
+          deposit_currency, local_amount, exchange_rate_used, sam_tx_id, sam_status,
+          payment_method, reference_code, status, note, deposit_id, proof_url,
+          custom_fields_json, discount_applied_usd, is_test
+        ) VALUES (?, 'deposit', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'approved', ?, (SELECT MAX(id) FROM deposits WHERE user_id = ? AND sam_tx_id = ? AND COALESCE(is_test, 0) = ?), ?, ?, ?, ?)`
+      ).bind(
+        params.userId,
+        commission.netAmountUsd,
+        commission.feePercent,
+        commission.feeAmountUsd,
+        commission.grossAmountUsd,
+        depositCurrency,
+        localAmount,
+        rateUsed,
+        finalTxId,
+        samStatusValue,
+        paymentMethodName,
+        referenceCode,
+        noteText,
+        params.userId,
+        finalTxId,
+        isTestInt,
+        proofUrl,
+        customFieldsJson,
+        commission.discountAppliedUsd,
+        isTestInt
+      ),
+      env.DB.prepare(
+        `UPDATE deposits
+         SET wallet_tx_id = (SELECT MAX(id) FROM wallet_transactions WHERE user_id = ?1 AND sam_tx_id = ?2 AND COALESCE(is_test, 0) = ?3)
+         WHERE id = (SELECT MAX(id) FROM deposits WHERE user_id = ?1 AND sam_tx_id = ?2 AND COALESCE(is_test, 0) = ?3)`
+      ).bind(params.userId, finalTxId, isTestInt),
+      env.DB.prepare(
+        `UPDATE verified_deposit_transactions
+         SET deposit_id = (SELECT MAX(id) FROM deposits WHERE user_id = ?1 AND sam_tx_id = ?2 AND COALESCE(is_test, 0) = ?3)
+         WHERE transaction_ref = ?4 AND deposit_method_id = ?5 AND COALESCE(is_test, 0) = ?3`
+      ).bind(params.userId, finalTxId, isTestInt, referenceCode, methodId),
+      balanceStmt,
+      env.DB.prepare('INSERT INTO notifications (user_id, title, message, is_read, is_test) VALUES (?, ?, ?, 0, ?)').bind(
+        params.userId,
+        dryRun ? '[محاكاة] تمت إضافة الرصيد التجريبي ✅' : 'تمت إضافة الرصيد بنجاح ✅',
+        `${dryRun ? '[SANDBOX] ' : ''}تم تأكيد الحوالة (${referenceCode}) عبر ${paymentMethodName} وإضافة $${formatWorkerUsdText(totalCreditUsd)} إلى ${dryRun ? 'الرصيد التجريبي المعزول' : 'رصيدك'} بنجاح${commission.feePercent > 0 ? ` (بعد خصم عمولة ${commission.feePercent}%)` : ''}.`,
+        isTestInt
+      ),
+    ]);
+
+    const afterBalances = await readWorkerUserBalances(env, params.userId);
+    const finalAudit: WorkerAutoDepositAuditSnapshot = {
+      balanceBefore: dryRun ? beforeInsideBatch.sandboxBalanceUsd : beforeInsideBatch.balanceUsd,
+      balanceAfter: dryRun ? afterBalances.sandboxBalanceUsd : afterBalances.balanceUsd,
+      realBalanceBefore: beforeInsideBatch.balanceUsd,
+      realBalanceAfter: afterBalances.balanceUsd,
+      grossAmountUsd: commission.grossAmountUsd,
+      localAmount,
+      currency: depositCurrency,
+      rateUsed,
+      feePercent: commission.feePercent,
+      feeAmountUsd: commission.feeAmountUsd,
+      netAmountUsd: commission.netAmountUsd,
+      discountAppliedUsd: commission.discountAppliedUsd,
+      totalCreditUsd,
+    };
+
+    recordWorkerSamVerifyDiagnostic({
+      route: routeTag,
+      provider: creds.provider,
+      identifier: effectiveWalletId,
+      methodId,
+      transactionRef: referenceCode,
+      expectedAmount: localAmount,
+      expectedCurrency: depositCurrency,
+      outcome: 'matched',
+      reasonCode: dryRun ? 'SANDBOX_MATCHED' : 'MATCHED',
+      reasonText: `${inspection.reasonText}${dryRun ? ' [SANDBOX]' : ''}`,
+      txCount: inspection.txCount,
+      netAmountUsd: totalCreditUsd,
+    });
+
+    const [deposit, tx, updatedUser] = await Promise.all([
+      env.DB.prepare(
+        "SELECT * FROM deposits WHERE user_id = ? AND sam_tx_id = ? AND COALESCE(is_test, 0) = ? AND status = 'approved' ORDER BY id DESC LIMIT 1"
+      )
+        .bind(params.userId, finalTxId, isTestInt)
+        .first<Record<string, unknown>>(),
+      env.DB.prepare(
+        "SELECT * FROM wallet_transactions WHERE user_id = ? AND sam_tx_id = ? AND COALESCE(is_test, 0) = ? AND status = 'approved' ORDER BY id DESC LIMIT 1"
+      )
+        .bind(params.userId, finalTxId, isTestInt)
+        .first<Record<string, unknown>>(),
+      env.DB.prepare('SELECT * FROM users WHERE id = ?').bind(params.userId).first<WorkerUserRow>(),
+    ]);
+
+    return {
+      ok: true,
+      status: 201,
+      verified: true,
+      code: dryRun ? 'SANDBOX_MATCHED' : 'MATCHED',
+      message: WORKER_PUBLIC_DEPOSIT_VERIFIED_AR,
+      reasonText: inspection.reasonText,
+      isTest: dryRun,
+      deposit,
+      transaction: tx,
+      user: updatedUser ? await sanitizeWorkerUser(updatedUser, env) : null,
+      audit: finalAudit,
+      inspection: {
+        reasonCode: inspection.reasonCode,
+        reasonText: inspection.reasonText,
+        txCount: inspection.txCount,
+      },
+    };
+  } catch (err) {
+    if (isWorkerUniqueConstraintError(err)) {
+      recordWorkerSamVerifyDiagnostic({
+        route: routeTag,
+        provider: creds.provider,
+        identifier: effectiveWalletId,
+        methodId,
+        transactionRef: referenceCode,
+        expectedAmount: localAmount,
+        expectedCurrency: depositCurrency,
+        outcome: 'duplicate',
+        reasonCode: 'UNIQUE_CONSTRAINT',
+        reasonText: `محاولة إعادة استخدام حوالة مقفلة مسبقاً (D1 unique constraint)${dryRun ? ' [SANDBOX]' : ''}`,
+      });
+      return {
+        ok: false,
+        status: 409,
+        code: 'UNIQUE_CONSTRAINT',
+        message: 'تم التحقق من هذه الحوالة وإيداع قيمتها مسبقاً',
+        reasonText: 'منع التكرار عبر قيد UNIQUE في قاعدة البيانات',
+        isTest: dryRun,
+        audit: baseAudit,
+      };
+    }
+    const diag = toWorkerSamDiagnosticError(err);
+    recordWorkerSamVerifyDiagnostic({
+      route: routeTag,
+      provider: creds.provider,
+      identifier: effectiveWalletId,
+      methodId,
+      transactionRef: referenceCode,
+      expectedAmount: localAmount,
+      expectedCurrency: depositCurrency,
+      outcome: 'error',
+      reasonCode: diag.code,
+      reasonText: diag.upstream_message ? `${diag.message} (${diag.upstream_message})` : diag.message,
+      samStatus: diag.status,
+      samCode: diag.code,
+    });
+    return {
+      ok: false,
+      status: 400,
+      code: diag.code,
+      message: WORKER_PUBLIC_DEPOSIT_NOT_FOUND_AR,
+      reasonText: diag.upstream_message ? `${diag.message} (${diag.upstream_message})` : diag.message,
+      isTest: dryRun,
+      audit: baseAudit,
+    };
+  }
+}
+
+function buildWorkerSandboxPresetMethod(presetKey: 'syriatel' | 'shamcash'): Record<string, unknown> {
+  if (presetKey === 'syriatel') {
+    return {
+      id: 0,
+      name_ar: 'سيريتل كاش (محاكاة)',
+      name_en: 'Syriatel Cash (Sandbox)',
+      deposit_type: 'automatic',
+      currency_code: 'SYP',
+      min_amount_usd: 1,
+      max_amount_usd: 50000,
+      fee_percent: 2,
+      discount_enabled: 0,
+      discount_percent: 0,
+      sam_provider: 'syriatel',
+      sam_wallet_id: '0999000000',
+      sam_verify_mode: 'transaction',
+      required_fields_json: JSON.stringify([
+        { key: 'sender_phone', label: 'رقم المرسل (سيريتل)', type: 'text', required: true },
+      ]),
+      is_active: 1,
+    };
+  }
+  return {
+    id: 0,
+    name_ar: 'شام كاش (محاكاة)',
+    name_en: 'Sham Cash (Sandbox)',
+    deposit_type: 'automatic',
+    currency_code: 'USD',
+    min_amount_usd: 1,
+    max_amount_usd: 50000,
+    fee_percent: 1.5,
+    discount_enabled: 0,
+    discount_percent: 0,
+    sam_provider: 'shamcash',
+    sam_wallet_id: 'sham_sandbox_wallet_01',
+    sam_verify_mode: 'transaction',
+    required_fields_json: JSON.stringify([
+      { key: 'sender_account', label: 'حساب/اسم المرسل (شام كاش)', type: 'text', required: true },
+    ]),
+    is_active: 1,
+  };
+}
+
+async function resolveWorkerSandboxTargetMethod(
+  env: Env,
+  params: { methodId?: number; providerPreset?: string }
+): Promise<Record<string, unknown>> {
+  const idNum = Number(params.methodId || 0);
+  if (idNum > 0) {
+    const row = await env.DB.prepare('SELECT * FROM payment_methods WHERE id = ?')
+      .bind(idNum)
+      .first<Record<string, unknown>>();
+    if (row) return row;
+  }
+  const preset = String(params.providerPreset || '').trim().toLowerCase();
+  if (preset === 'syriatel') return buildWorkerSandboxPresetMethod('syriatel');
+  if (preset === 'shamcash') return buildWorkerSandboxPresetMethod('shamcash');
+
+  const autoRow = await env.DB.prepare(
+    "SELECT * FROM payment_methods WHERE deposit_type = 'automatic' AND is_active = 1 ORDER BY id ASC LIMIT 1"
+  ).first<Record<string, unknown>>();
+  if (autoRow) return autoRow;
+
+  return buildWorkerSandboxPresetMethod('shamcash');
+}
+
+function makeWorkerSandboxIncomingTx(params: {
+  referenceCode: string;
+  amount: number;
+  currency: string;
+  sender?: string;
+  direction?: string;
+  status?: string;
+}): WorkerSamTransaction {
+  const nowIso = new Date().toISOString();
+  return {
+    id: params.referenceCode,
+    transactionRef: params.referenceCode,
+    amount: params.amount,
+    currency: params.currency,
+    direction: params.direction ?? 'in',
+    type: 'credit',
+    counterparty: params.sender || 'sandbox-sender',
+    description: 'Simulated incoming transfer (Dry-Run)',
+    status: params.status ?? 'completed',
+    occurredAt: nowIso,
+    raw: {
+      id: params.referenceCode,
+      transactionRef: params.referenceCode,
+      amount: params.amount,
+      currency: params.currency,
+      simulated: true,
+    },
+  };
+}
+
+function buildWorkerDefaultRequiredInputs(methodRow: Record<string, unknown>, senderOverride?: string): Record<string, string> {
+  const out: Record<string, string> = {};
+  const defaultSender =
+    senderOverride ||
+    (String(methodRow.sam_provider || '').toLowerCase() === 'syriatel' ? '0933123456' : 'sham_sender_demo');
+  try {
+    const parsed = JSON.parse(String(methodRow.required_fields_json || '[]'));
+    if (Array.isArray(parsed)) {
+      for (const f of parsed) {
+        const label = String(f.label || f.key || '').trim();
+        if (label) {
+          out[label] = defaultSender;
+        }
+      }
+    }
+  } catch {
+    // ignore
+  }
+  if (Object.keys(out).length === 0) {
+    out['حساب المرسل'] = defaultSender;
+  }
+  return out;
+}
+
+async function simulateWorkerSingleAutoDeposit(
+  env: Env,
+  params: {
+    userId: number;
+    methodId?: number;
+    providerPreset?: string;
+    referenceCode: string;
+    localAmount?: number;
+    usdAmount?: number;
+    sender?: string;
+    customFields?: Record<string, unknown>;
+    outcomeMode?: 'match' | 'missing_ref' | 'amount_mismatch' | 'currency_mismatch' | 'outgoing_dir' | 'duplicate_only';
+  }
+): Promise<WorkerAutoDepositVerifyResult> {
+  const methodRow = await resolveWorkerSandboxTargetMethod(env, {
+    methodId: params.methodId,
+    providerPreset: params.providerPreset,
+  });
+  const effectiveMethod: Record<string, unknown> = {
+    ...methodRow,
+    sam_verify_mode:
+      String(methodRow.sam_verify_mode || 'both') === 'invoice' ? 'both' : methodRow.sam_verify_mode || 'both',
+  };
+
+  const depCurrency = String(effectiveMethod.currency_code || 'USD').trim().toUpperCase() || 'USD';
+  const rate = await resolveWorkerCurrencyRate(env, depCurrency);
+  const localAmt =
+    params.localAmount && params.localAmount > 0
+      ? roundWorkerDecimal(params.localAmount, 4)
+      : params.usdAmount && params.usdAmount > 0
+        ? roundWorkerDecimal(params.usdAmount * rate, 4)
+        : roundWorkerDecimal(10 * rate, 4);
+
+  const outcomeMode = params.outcomeMode || 'match';
+  let sandboxTxs: WorkerSamTransaction[] = [];
+  if (outcomeMode === 'match' || outcomeMode === 'duplicate_only') {
+    sandboxTxs = [
+      makeWorkerSandboxIncomingTx({
+        referenceCode: params.referenceCode,
+        amount: localAmt,
+        currency: depCurrency,
+        sender: params.sender,
+      }),
+    ];
+  } else if (outcomeMode === 'amount_mismatch') {
+    sandboxTxs = [
+      makeWorkerSandboxIncomingTx({
+        referenceCode: params.referenceCode,
+        amount: roundWorkerDecimal(localAmt * 0.5, 4),
+        currency: depCurrency,
+        sender: params.sender,
+      }),
+    ];
+  } else if (outcomeMode === 'currency_mismatch') {
+    const wrongCurr = depCurrency === 'EUR' ? 'GBP' : 'EUR';
+    sandboxTxs = [
+      makeWorkerSandboxIncomingTx({
+        referenceCode: params.referenceCode,
+        amount: localAmt,
+        currency: wrongCurr,
+        sender: params.sender,
+      }),
+    ];
+  } else if (outcomeMode === 'outgoing_dir') {
+    sandboxTxs = [
+      makeWorkerSandboxIncomingTx({
+        referenceCode: params.referenceCode,
+        amount: localAmt,
+        currency: depCurrency,
+        direction: 'out',
+        sender: params.sender,
+      }),
+    ];
+  } else if (outcomeMode === 'missing_ref') {
+    sandboxTxs = [
+      makeWorkerSandboxIncomingTx({
+        referenceCode: `${params.referenceCode}-OTHER`,
+        amount: localAmt,
+        currency: depCurrency,
+        sender: params.sender,
+      }),
+    ];
+  }
+
+  const mergedCustom =
+    params.customFields && Object.keys(params.customFields).length > 0
+      ? params.customFields
+      : buildWorkerDefaultRequiredInputs(effectiveMethod, params.sender);
+
+  return processWorkerAutoDepositTransactionVerification(env, {
+    userId: params.userId,
+    methodRow: effectiveMethod,
+    referenceCodeRaw: params.referenceCode,
+    localAmountInput: localAmt,
+    currencyCodeInput: depCurrency,
+    customFields: mergedCustom,
+    note: `محاكاة يدوية (${outcomeMode})`,
+    routeTag: 'POST /api/admin/auto-deposit-sandbox/simulate',
+    dryRun: true,
+    sandboxTransactions: sandboxTxs,
+  });
+}
+
+async function runWorkerAutoDepositTestSuite(
+  env: Env,
+  params: {
+    triggeredByUserId: number;
+    targetUserId: number;
+    methodId?: number;
+    providerPreset?: string;
+  }
+): Promise<WorkerSandboxSuiteReport> {
+  const startedAt = Date.now();
+  const baseMethod = await resolveWorkerSandboxTargetMethod(env, {
+    methodId: params.methodId,
+    providerPreset: params.providerPreset,
+  });
+  const effectiveMethod: Record<string, unknown> = {
+    ...baseMethod,
+    is_active: 1,
+    sam_verify_mode:
+      String(baseMethod.sam_verify_mode || 'both').toLowerCase() === 'invoice'
+        ? 'both'
+        : baseMethod.sam_verify_mode || 'both',
+  };
+
+  const targetUser = await env.DB.prepare('SELECT id, username FROM users WHERE id = ?')
+    .bind(params.targetUserId)
+    .first<{ id: number; username: string }>();
+  if (!targetUser) {
+    throw new Error('المستخدم المستهدف للاختبار غير موجود');
+  }
+
+  const depCurrency = String(effectiveMethod.currency_code || 'USD').trim().toUpperCase() || 'USD';
+  const rate = await resolveWorkerCurrencyRate(env, depCurrency);
+  const samProvider = String(effectiveMethod.sam_provider || params.providerPreset || 'shamcash').toLowerCase();
+  const provTag = samProvider === 'syriatel' ? 'SYR' : 'SHAM';
+  const runSeed = `${Date.now().toString().slice(-6)}-${randomHex(2).toUpperCase()}`;
+  const senderDefault = samProvider === 'syriatel' ? '0933887766' : 'sham_acc_demo_99';
+  const requiredInputs = buildWorkerDefaultRequiredInputs(effectiveMethod, senderDefault);
+
+  const steps: WorkerSandboxSuiteStepResult[] = [];
+
+  // Scenario 1: Successful New Deposit
+  const s1Start = Date.now();
+  const s1Ref = `SIM-${provTag}-OK-${runSeed}`;
+  const minAllowedUsd = Math.max(1, Number(effectiveMethod.min_amount_usd || 1));
+  const s1TargetUsd = Math.max(minAllowedUsd, 25);
+  const s1LocalAmount = roundWorkerDecimal(s1TargetUsd * rate, 4);
+  const s1ExpectedCommission = calculateWorkerDepositCommission({
+    grossAmountUsd: roundWorkerDecimal(s1LocalAmount / rate, 4),
+    feePercent: parseWorkerDecimal(effectiveMethod.fee_percent ?? 0),
+    discountEnabled: Number(effectiveMethod.discount_enabled ?? 0),
+    discountPercent: parseWorkerDecimal(effectiveMethod.discount_percent ?? 0),
+  });
+
+  const s1Res = await processWorkerAutoDepositTransactionVerification(env, {
+    userId: targetUser.id,
+    methodRow: effectiveMethod,
+    referenceCodeRaw: s1Ref,
+    localAmountInput: s1LocalAmount,
+    currencyCodeInput: depCurrency,
+    customFields: requiredInputs,
+    note: 'اختبار آلي #1: إيداع جديد ناجح',
+    routeTag: 'SANDBOX-SUITE #1',
+    dryRun: true,
+    sandboxTransactions: [
+      makeWorkerSandboxIncomingTx({
+        referenceCode: s1Ref,
+        amount: s1LocalAmount,
+        currency: depCurrency,
+        sender: senderDefault,
+      }),
+    ],
+  });
+
+  const s1DepositId = Number((s1Res.deposit as { id?: number } | null)?.id || 0);
+  const s1DbTagged =
+    s1DepositId > 0
+      ? Boolean(
+          await env.DB.prepare('SELECT id FROM deposits WHERE id = ? AND is_test = 1')
+            .bind(s1DepositId)
+            .first<{ id: number }>()
+        )
+      : false;
+  const s1ExpectedDelta = s1ExpectedCommission.totalCreditUsd;
+  const s1ActualDelta = roundWorkerDecimal(s1Res.audit.balanceAfter - s1Res.audit.balanceBefore, 4);
+  const s1Assertions = [
+    {
+      label: 'قبول العملية وتأكيدها عبر خط الإيداع الفعلي',
+      passed: s1Res.ok === true && s1Res.verified === true,
+      expected: 'ok=true, verified=true',
+      actual: `ok=${s1Res.ok}, code=${s1Res.code}`,
+    },
+    {
+      label: 'إضافة الصافي الصحيح إلى الرصيد التجريبي المعزول',
+      passed: Math.abs(s1ActualDelta - s1ExpectedDelta) <= 0.0005,
+      expected: `+$${s1ExpectedDelta}`,
+      actual: `+$${s1ActualDelta}`,
+    },
+    {
+      label: 'بقاء الرصيد الحقيقي للمستخدم دون أي تغيير',
+      passed: s1Res.audit.realBalanceAfter === s1Res.audit.realBalanceBefore,
+      expected: `$${s1Res.audit.realBalanceBefore}`,
+      actual: `$${s1Res.audit.realBalanceAfter}`,
+    },
+    {
+      label: 'تسجيل العملية بوسم الاختبار (is_test = 1)',
+      passed: s1DbTagged,
+      expected: 'is_test=1',
+      actual: s1DbTagged ? 'is_test=1' : 'missing/0',
+    },
+  ];
+  steps.push({
+    id: 'scenario_1_new_deposit',
+    name_ar: '1. إيداع تلقائي ناجح جديد',
+    name_en: '1. Successful New Auto-Deposit',
+    passed: s1Assertions.every((a) => a.passed),
+    duration_ms: Date.now() - s1Start,
+    inputs: {
+      method: effectiveMethod.name_ar,
+      provider: samProvider,
+      reference_code: s1Ref,
+      local_amount: s1LocalAmount,
+      currency: depCurrency,
+      sender: senderDefault,
+    },
+    audit: s1Res.audit,
+    reason: s1Assertions.every((a) => a.passed)
+      ? 'تمت مطابقة العملية وحساب العمولة وتحديث الرصيد المعزول وتسجيلها كعملية اختبار بنجاح.'
+      : s1Res.reasonText || s1Res.message,
+    assertions: s1Assertions,
+  });
+
+  // Scenario 2: Duplicate / Idempotency Check
+  const s2Start = Date.now();
+  const s2Res = await processWorkerAutoDepositTransactionVerification(env, {
+    userId: targetUser.id,
+    methodRow: effectiveMethod,
+    referenceCodeRaw: s1Ref,
+    localAmountInput: s1LocalAmount,
+    currencyCodeInput: depCurrency,
+    customFields: requiredInputs,
+    note: 'اختبار آلي #2: تكرار نفس المرجع',
+    routeTag: 'SANDBOX-SUITE #2',
+    dryRun: true,
+    sandboxTransactions: [
+      makeWorkerSandboxIncomingTx({
+        referenceCode: s1Ref,
+        amount: s1LocalAmount,
+        currency: depCurrency,
+        sender: senderDefault,
+      }),
+    ],
+  });
+
+  const s2Assertions = [
+    {
+      label: 'رفض المرجع المكرر بحالة 409 (Idempotency)',
+      passed: s2Res.ok === false && s2Res.status === 409 && s2Res.code === 'ALREADY_VERIFIED',
+      expected: 'status=409, code=ALREADY_VERIFIED',
+      actual: `status=${s2Res.status}, code=${s2Res.code}`,
+    },
+    {
+      label: 'عدم إضافة أي رصيد مكرر عند إعادة الإرسال',
+      passed: s2Res.audit.balanceAfter === s2Res.audit.balanceBefore,
+      expected: 'delta=$0',
+      actual: `delta=$${roundWorkerDecimal(s2Res.audit.balanceAfter - s2Res.audit.balanceBefore, 4)}`,
+    },
+  ];
+  steps.push({
+    id: 'scenario_2_duplicate_idempotency',
+    name_ar: '2. منع تكرار الإيداع (Idempotency)',
+    name_en: '2. Duplicate Prevention (Idempotency)',
+    passed: s2Assertions.every((a) => a.passed),
+    duration_ms: Date.now() - s2Start,
+    inputs: {
+      method: effectiveMethod.name_ar,
+      reference_code: s1Ref,
+      local_amount: s1LocalAmount,
+      currency: depCurrency,
+      replayed: true,
+    },
+    audit: s2Res.audit,
+    reason: s2Assertions.every((a) => a.passed)
+      ? `تم رفض تكرار المرجع (${s1Ref}) فوراً ومنع أي إضافة مزدوجة للرصيد.`
+      : `فشل التحقق من منع التكرار: ${s2Res.message}`,
+    assertions: s2Assertions,
+  });
+
+  // Scenario 3: Commission & Boundary Precision
+  const s3Start = Date.now();
+  const s3IntUsd = Math.max(minAllowedUsd, 50);
+  const s3DecUsd = Math.max(minAllowedUsd, 17.35);
+  const s3IntLocal = roundWorkerDecimal(s3IntUsd * rate, 4);
+  const s3DecLocal = roundWorkerDecimal(s3DecUsd * rate, 4);
+
+  const s3RefInt = `SIM-${provTag}-INT-${runSeed}`;
+  const s3ResInt = await processWorkerAutoDepositTransactionVerification(env, {
+    userId: targetUser.id,
+    methodRow: effectiveMethod,
+    referenceCodeRaw: s3RefInt,
+    localAmountInput: s3IntLocal,
+    currencyCodeInput: depCurrency,
+    customFields: requiredInputs,
+    note: 'اختبار آلي #3A: مبلغ صحيح',
+    routeTag: 'SANDBOX-SUITE #3A',
+    dryRun: true,
+    sandboxTransactions: [
+      makeWorkerSandboxIncomingTx({ referenceCode: s3RefInt, amount: s3IntLocal, currency: depCurrency }),
+    ],
+  });
+
+  const s3RefDec = `SIM-${provTag}-DEC-${runSeed}`;
+  const s3ResDec = await processWorkerAutoDepositTransactionVerification(env, {
+    userId: targetUser.id,
+    methodRow: effectiveMethod,
+    referenceCodeRaw: s3RefDec,
+    localAmountInput: s3DecLocal,
+    currencyCodeInput: depCurrency,
+    customFields: requiredInputs,
+    note: 'اختبار آلي #3B: مبلغ عشري',
+    routeTag: 'SANDBOX-SUITE #3B',
+    dryRun: true,
+    sandboxTransactions: [
+      makeWorkerSandboxIncomingTx({ referenceCode: s3RefDec, amount: s3DecLocal, currency: depCurrency }),
+    ],
+  });
+
+  const methodFeePct = parseWorkerDecimal(effectiveMethod.fee_percent ?? 0);
+  const explicitFeeMethod: Record<string, unknown> = {
+    ...effectiveMethod,
+    fee_percent: methodFeePct > 0 ? methodFeePct : 3.5,
+  };
+  const s3RefFee = `SIM-${provTag}-FEE-${runSeed}`;
+  const s3FeeTestUsd = Math.max(minAllowedUsd, 40.5);
+  const s3FeeTestLocal = roundWorkerDecimal(s3FeeTestUsd * rate, 4);
+  const s3ResFee = await processWorkerAutoDepositTransactionVerification(env, {
+    userId: targetUser.id,
+    methodRow: explicitFeeMethod,
+    referenceCodeRaw: s3RefFee,
+    localAmountInput: s3FeeTestLocal,
+    currencyCodeInput: depCurrency,
+    customFields: requiredInputs,
+    note: 'اختبار آلي #3C: خصم العمولة الفعلي',
+    routeTag: 'SANDBOX-SUITE #3C',
+    dryRun: true,
+    sandboxTransactions: [
+      makeWorkerSandboxIncomingTx({ referenceCode: s3RefFee, amount: s3FeeTestLocal, currency: depCurrency }),
+    ],
+  });
+  const expectedFeeMath = calculateWorkerDepositCommission({
+    grossAmountUsd: roundWorkerDecimal(s3FeeTestLocal / rate, 4),
+    feePercent: Number(explicitFeeMethod.fee_percent),
+    discountEnabled: Number(explicitFeeMethod.discount_enabled ?? 0),
+    discountPercent: parseWorkerDecimal(explicitFeeMethod.discount_percent ?? 0),
+  });
+
+  const belowMinUsd = Math.max(0.01, roundWorkerDecimal(minAllowedUsd * 0.5, 4));
+  const belowMinLocal = roundWorkerDecimal(belowMinUsd * rate, 4);
+  const s3BelowMinRes =
+    minAllowedUsd > 0.02
+      ? await processWorkerAutoDepositTransactionVerification(env, {
+          userId: targetUser.id,
+          methodRow: effectiveMethod,
+          referenceCodeRaw: `SIM-${provTag}-LOW-${runSeed}`,
+          localAmountInput: belowMinLocal,
+          currencyCodeInput: depCurrency,
+          customFields: requiredInputs,
+          note: 'اختبار آلي #3D: أقل من الحد الأدنى',
+          routeTag: 'SANDBOX-SUITE #3D',
+          dryRun: true,
+          sandboxTransactions: [
+            makeWorkerSandboxIncomingTx({
+              referenceCode: `SIM-${provTag}-LOW-${runSeed}`,
+              amount: belowMinLocal,
+              currency: depCurrency,
+            }),
+          ],
+        })
+      : { ok: false, status: 400, code: 'AMOUNT_OUT_OF_RANGE', audit: s3ResFee.audit };
+
+  const intExpected = calculateWorkerDepositCommission({
+    grossAmountUsd: roundWorkerDecimal(s3IntLocal / rate, 4),
+    feePercent: methodFeePct,
+    discountEnabled: Number(effectiveMethod.discount_enabled ?? 0),
+    discountPercent: parseWorkerDecimal(effectiveMethod.discount_percent ?? 0),
+  });
+  const decExpected = calculateWorkerDepositCommission({
+    grossAmountUsd: roundWorkerDecimal(s3DecLocal / rate, 4),
+    feePercent: methodFeePct,
+    discountEnabled: Number(effectiveMethod.discount_enabled ?? 0),
+    discountPercent: parseWorkerDecimal(effectiveMethod.discount_percent ?? 0),
+  });
+
+  const s3Assertions = [
+    {
+      label: `مبلغ صحيح ($${s3IntUsd}): دقة الصافي المضاف`,
+      passed:
+        s3ResInt.ok &&
+        Math.abs((s3ResInt.audit.balanceAfter - s3ResInt.audit.balanceBefore) - intExpected.totalCreditUsd) <= 0.0005,
+      expected: `+$${intExpected.totalCreditUsd}`,
+      actual: `+$${roundWorkerDecimal(s3ResInt.audit.balanceAfter - s3ResInt.audit.balanceBefore, 4)}`,
+    },
+    {
+      label: `مبلغ عشري ($${s3DecUsd}): دقة التحويل والعمولة`,
+      passed:
+        s3ResDec.ok &&
+        Math.abs((s3ResDec.audit.balanceAfter - s3ResDec.audit.balanceBefore) - decExpected.totalCreditUsd) <= 0.0005,
+      expected: `+$${decExpected.totalCreditUsd}`,
+      actual: `+$${roundWorkerDecimal(s3ResDec.audit.balanceAfter - s3ResDec.audit.balanceBefore, 4)}`,
+    },
+    {
+      label: `اختبار نسبة العمولة (${explicitFeeMethod.fee_percent}%): دقة الخصم والصافي`,
+      passed:
+        s3ResFee.ok &&
+        Math.abs(s3ResFee.audit.feeAmountUsd - expectedFeeMath.feeAmountUsd) <= 0.0005 &&
+        Math.abs((s3ResFee.audit.balanceAfter - s3ResFee.audit.balanceBefore) - expectedFeeMath.totalCreditUsd) <= 0.0005,
+      expected: `fee=-$${expectedFeeMath.feeAmountUsd}, net=+$${expectedFeeMath.totalCreditUsd}`,
+      actual: `fee=-$${s3ResFee.audit.feeAmountUsd}, net=+$${roundWorkerDecimal(s3ResFee.audit.balanceAfter - s3ResFee.audit.balanceBefore, 4)}`,
+    },
+    {
+      label: `رفض المبلغ الأقل من الحد الأدنى ($${minAllowedUsd}) دون تعديل الرصيد`,
+      passed:
+        !s3BelowMinRes.ok &&
+        s3BelowMinRes.code === 'AMOUNT_OUT_OF_RANGE' &&
+        s3BelowMinRes.audit.balanceAfter === s3BelowMinRes.audit.balanceBefore,
+      expected: 'code=AMOUNT_OUT_OF_RANGE, delta=$0',
+      actual: `code=${s3BelowMinRes.code}, delta=$${roundWorkerDecimal(s3BelowMinRes.audit.balanceAfter - s3BelowMinRes.audit.balanceBefore, 4)}`,
+    },
+  ];
+  const s3TotalAdded = roundWorkerDecimal(
+    (s3ResInt.audit.balanceAfter - s3ResInt.audit.balanceBefore) +
+      (s3ResDec.audit.balanceAfter - s3ResDec.audit.balanceBefore) +
+      (s3ResFee.audit.balanceAfter - s3ResFee.audit.balanceBefore),
+    4
+  );
+  const s3TotalFee = roundWorkerDecimal(
+    s3ResInt.audit.feeAmountUsd + s3ResDec.audit.feeAmountUsd + s3ResFee.audit.feeAmountUsd,
+    4
+  );
+  const s3TotalGross = roundWorkerDecimal(
+    s3ResInt.audit.grossAmountUsd + s3ResDec.audit.grossAmountUsd + s3ResFee.audit.grossAmountUsd,
+    4
+  );
+  steps.push({
+    id: 'scenario_3_commission_precision',
+    name_ar: '3. دقة حساب العمولة والحدود المالية',
+    name_en: '3. Commission & Boundary Precision',
+    passed: s3Assertions.every((a) => a.passed),
+    duration_ms: Date.now() - s3Start,
+    inputs: {
+      integer_usd: s3IntUsd,
+      decimal_usd: s3DecUsd,
+      fee_test_usd: s3FeeTestUsd,
+      tested_fee_percent: Number(explicitFeeMethod.fee_percent),
+      min_amount_usd: minAllowedUsd,
+      currency: depCurrency,
+    },
+    audit: {
+      balanceBefore: s3ResInt.audit.balanceBefore,
+      balanceAfter: s3ResFee.audit.balanceAfter,
+      realBalanceBefore: s3ResInt.audit.realBalanceBefore,
+      realBalanceAfter: s3ResFee.audit.realBalanceAfter,
+      grossAmountUsd: s3TotalGross,
+      localAmount: roundWorkerDecimal(s3IntLocal + s3DecLocal + s3FeeTestLocal, 4),
+      currency: depCurrency,
+      rateUsed: rate,
+      feePercent: Number(explicitFeeMethod.fee_percent),
+      feeAmountUsd: s3TotalFee,
+      netAmountUsd: s3TotalAdded,
+      discountAppliedUsd: roundWorkerDecimal(
+        s3ResInt.audit.discountAppliedUsd + s3ResDec.audit.discountAppliedUsd + s3ResFee.audit.discountAppliedUsd,
+        4
+      ),
+      totalCreditUsd: s3TotalAdded,
+    },
+    reason: s3Assertions.every((a) => a.passed)
+      ? 'تطابقت جميع حسابات العمولة والمبالغ العشرية والحدود الدنيا بدقة كاملة.'
+      : 'وجد عدم تطابق في أحد اختبارات العمولة أو الحدود.',
+    assertions: s3Assertions,
+  });
+
+  // Scenario 4: Invalid / Missing / Mismatched Payload
+  const s4Start = Date.now();
+  const s4MissingRef = await processWorkerAutoDepositTransactionVerification(env, {
+    userId: targetUser.id,
+    methodRow: effectiveMethod,
+    referenceCodeRaw: '',
+    localAmountInput: s1LocalAmount,
+    currencyCodeInput: depCurrency,
+    customFields: requiredInputs,
+    routeTag: 'SANDBOX-SUITE #4A',
+    dryRun: true,
+    sandboxTransactions: [],
+  });
+
+  const s4NotFoundRef = await processWorkerAutoDepositTransactionVerification(env, {
+    userId: targetUser.id,
+    methodRow: effectiveMethod,
+    referenceCodeRaw: `SIM-MISSING-${runSeed}`,
+    localAmountInput: s1LocalAmount,
+    currencyCodeInput: depCurrency,
+    customFields: requiredInputs,
+    routeTag: 'SANDBOX-SUITE #4B',
+    dryRun: true,
+    sandboxTransactions: [
+      makeWorkerSandboxIncomingTx({
+        referenceCode: `SIM-DIFFERENT-${runSeed}`,
+        amount: s1LocalAmount,
+        currency: depCurrency,
+      }),
+    ],
+  });
+
+  const wrongCurr = depCurrency === 'EUR' ? 'GBP' : 'EUR';
+  const s4WrongCurrencyRef = `SIM-${provTag}-CURR-${runSeed}`;
+  const s4WrongCurr = await processWorkerAutoDepositTransactionVerification(env, {
+    userId: targetUser.id,
+    methodRow: effectiveMethod,
+    referenceCodeRaw: s4WrongCurrencyRef,
+    localAmountInput: s1LocalAmount,
+    currencyCodeInput: depCurrency,
+    customFields: requiredInputs,
+    routeTag: 'SANDBOX-SUITE #4C',
+    dryRun: true,
+    sandboxTransactions: [
+      makeWorkerSandboxIncomingTx({
+        referenceCode: s4WrongCurrencyRef,
+        amount: s1LocalAmount,
+        currency: wrongCurr,
+      }),
+    ],
+  });
+
+  const s4OutgoingRef = `SIM-${provTag}-OUT-${runSeed}`;
+  const s4Outgoing = await processWorkerAutoDepositTransactionVerification(env, {
+    userId: targetUser.id,
+    methodRow: effectiveMethod,
+    referenceCodeRaw: s4OutgoingRef,
+    localAmountInput: s1LocalAmount,
+    currencyCodeInput: depCurrency,
+    customFields: requiredInputs,
+    routeTag: 'SANDBOX-SUITE #4D',
+    dryRun: true,
+    sandboxTransactions: [
+      makeWorkerSandboxIncomingTx({
+        referenceCode: s4OutgoingRef,
+        amount: s1LocalAmount,
+        currency: depCurrency,
+        direction: 'out',
+      }),
+    ],
+  });
+
+  const s4MissingFieldMethod: Record<string, unknown> = {
+    ...effectiveMethod,
+    required_fields_json: JSON.stringify([{ key: 'sender_phone', label: 'رقم المرسل', required: true }]),
+  };
+  const s4MissingField = await processWorkerAutoDepositTransactionVerification(env, {
+    userId: targetUser.id,
+    methodRow: s4MissingFieldMethod,
+    referenceCodeRaw: `SIM-${provTag}-NOFLD-${runSeed}`,
+    localAmountInput: s1LocalAmount,
+    currencyCodeInput: depCurrency,
+    customFields: {},
+    routeTag: 'SANDBOX-SUITE #4E',
+    dryRun: true,
+    sandboxTransactions: [],
+  });
+
+  const s4Assertions = [
+    {
+      label: 'رفض المرجع الفارغ بأمان',
+      passed: !s4MissingRef.ok && s4MissingRef.code === 'MISSING_REFERENCE',
+      expected: 'MISSING_REFERENCE',
+      actual: s4MissingRef.code,
+    },
+    {
+      label: 'رفض المرجع غير المطابق (TX_REF_NOT_FOUND)',
+      passed: !s4NotFoundRef.ok && s4NotFoundRef.code === 'TX_REF_NOT_FOUND',
+      expected: 'TX_REF_NOT_FOUND',
+      actual: s4NotFoundRef.code,
+    },
+    {
+      label: `رفض العملة المخالفة (${wrongCurr} بدلاً من ${depCurrency})`,
+      passed: !s4WrongCurr.ok && s4WrongCurr.code === 'CURRENCY_MISMATCH',
+      expected: 'CURRENCY_MISMATCH',
+      actual: s4WrongCurr.code,
+    },
+    {
+      label: 'رفض الحوالات الصادرة (direction=out)',
+      passed: !s4Outgoing.ok && s4Outgoing.code === 'DIRECTION_NOT_INCOMING',
+      expected: 'DIRECTION_NOT_INCOMING',
+      actual: s4Outgoing.code,
+    },
+    {
+      label: 'رفض نقص الحقول المطلوبة (رقم/حساب المرسل)',
+      passed: !s4MissingField.ok && s4MissingField.code === 'MISSING_REQUIRED_FIELD',
+      expected: 'MISSING_REQUIRED_FIELD',
+      actual: s4MissingField.code,
+    },
+    {
+      label: 'عدم تعديل أي رصيد خلال جميع حالات الرفض',
+      passed:
+        s4MissingRef.audit.balanceAfter === s4MissingRef.audit.balanceBefore &&
+        s4NotFoundRef.audit.balanceAfter === s4NotFoundRef.audit.balanceBefore &&
+        s4WrongCurr.audit.balanceAfter === s4WrongCurr.audit.balanceBefore &&
+        s4Outgoing.audit.balanceAfter === s4Outgoing.audit.balanceBefore &&
+        s4MissingField.audit.balanceAfter === s4MissingField.audit.balanceBefore,
+      expected: 'delta=$0 across all 5 cases',
+      actual: `final=$${s4MissingField.audit.balanceAfter}`,
+    },
+  ];
+
+  steps.push({
+    id: 'scenario_4_invalid_and_mismatch',
+    name_ar: '4. رفض البيانات الناقصة والعملات/المراجع غير المطابقة',
+    name_en: '4. Invalid Payload & Currency/Ref Mismatch Rejection',
+    passed: s4Assertions.every((a) => a.passed),
+    duration_ms: Date.now() - s4Start,
+    inputs: {
+      missing_ref: '(empty)',
+      mismatched_ref: `SIM-MISSING-${runSeed}`,
+      wrong_currency: wrongCurr,
+      direction: 'out',
+      missing_required_field: 'رقم المرسل',
+    },
+    audit: s4MissingField.audit,
+    reason: s4Assertions.every((a) => a.passed)
+      ? 'تم رفض جميع الحالات غير الصالحة والمخالفة بأمان تام دون المساس بأي رصيد.'
+      : 'فشل أحد اختبارات الرفض الآمن.',
+    assertions: s4Assertions,
+  });
+
+  const passedCount = steps.filter((s) => s.passed).length;
+  const failedCount = steps.length - passedCount;
+  const overallStatus: 'passed' | 'failed' = failedCount === 0 ? 'passed' : 'failed';
+  const durationMs = Date.now() - startedAt;
+  const createdAt = new Date().toISOString();
+
+  const reportBase = {
+    passed: overallStatus === 'passed',
+    provider: samProvider,
+    method_id: Number(effectiveMethod.id || 0) || null,
+    method_name: String(effectiveMethod.name_ar || effectiveMethod.name_en || samProvider),
+    target_user_id: targetUser.id,
+    target_username: targetUser.username,
+    overall_status: overallStatus,
+    passed_count: passedCount,
+    failed_count: failedCount,
+    duration_ms: durationMs,
+    created_at: createdAt,
+    steps,
+  };
+
+  const ins = await env.DB.prepare(
+    `INSERT INTO auto_deposit_test_runs (
+      triggered_by_user_id, method_id, method_name, provider, mode,
+      overall_status, passed_count, failed_count, duration_ms, report_json
+    ) VALUES (?, ?, ?, ?, 'suite', ?, ?, ?, ?, ?)`
+  )
+    .bind(
+      params.triggeredByUserId || null,
+      reportBase.method_id,
+      reportBase.method_name,
+      reportBase.provider,
+      reportBase.overall_status,
+      reportBase.passed_count,
+      reportBase.failed_count,
+      reportBase.duration_ms,
+      JSON.stringify(reportBase)
+    )
+    .run();
+
+  return {
+    run_id: Number(ins.meta?.last_row_id || 0),
+    ...reportBase,
+  };
+}
+
+async function getWorkerAutoDepositSandboxStats(env: Env) {
+  const [depRow, txRow, locksRow, balRow, runsRow] = await Promise.all([
+    env.DB.prepare('SELECT COUNT(*) as c FROM deposits WHERE COALESCE(is_test, 0) = 1').first<{ c: number }>(),
+    env.DB.prepare('SELECT COUNT(*) as c FROM wallet_transactions WHERE COALESCE(is_test, 0) = 1').first<{ c: number }>(),
+    env.DB.prepare('SELECT COUNT(*) as c FROM verified_deposit_transactions WHERE COALESCE(is_test, 0) = 1').first<{
+      c: number;
+    }>(),
+    env.DB.prepare('SELECT COALESCE(SUM(COALESCE(sandbox_balance_usd, 0)), 0) as total FROM users').first<{
+      total: number;
+    }>(),
+    env.DB.prepare('SELECT COUNT(*) as c FROM auto_deposit_test_runs').first<{ c: number }>(),
+  ]);
+
+  return {
+    test_deposits_count: Number(depRow?.c || 0),
+    test_wallet_tx_count: Number(txRow?.c || 0),
+    test_locks_count: Number(locksRow?.c || 0),
+    total_sandbox_balance_usd: roundWorkerDecimal(Number(balRow?.total || 0), 4),
+    test_runs_count: Number(runsRow?.c || 0),
+  };
+}
+
+async function listWorkerAutoDepositTestRuns(env: Env, limit = 10): Promise<WorkerSandboxSuiteReport[]> {
+  const rows = await env.DB.prepare(
+    'SELECT id, report_json, created_at FROM auto_deposit_test_runs ORDER BY id DESC LIMIT ?'
+  )
+    .bind(Math.max(1, Math.min(50, limit)))
+    .all<{ id: number; report_json: string; created_at: string }>();
+
+  return rows.results
+    .map((r) => {
+      try {
+        const parsed = JSON.parse(r.report_json) as Omit<WorkerSandboxSuiteReport, 'run_id'>;
+        return {
+          run_id: r.id,
+          ...parsed,
+          passed: parsed.passed !== undefined ? Boolean(parsed.passed) : parsed.overall_status === 'passed',
+          created_at: parsed.created_at || r.created_at,
+        };
+      } catch {
+        return null;
+      }
+    })
+    .filter((x): x is WorkerSandboxSuiteReport => Boolean(x));
+}
+
+async function cleanupWorkerAutoDepositSandboxData(env: Env, options?: { clearRuns?: boolean }) {
+  const stmts: D1PreparedStatement[] = [
+    env.DB.prepare('DELETE FROM verified_deposit_transactions WHERE COALESCE(is_test, 0) = 1'),
+    env.DB.prepare('DELETE FROM wallet_transactions WHERE COALESCE(is_test, 0) = 1'),
+    env.DB.prepare('DELETE FROM deposits WHERE COALESCE(is_test, 0) = 1'),
+    env.DB.prepare('DELETE FROM notifications WHERE COALESCE(is_test, 0) = 1'),
+    env.DB.prepare('UPDATE users SET sandbox_balance_usd = 0 WHERE COALESCE(sandbox_balance_usd, 0) != 0'),
+  ];
+  if (options?.clearRuns) {
+    stmts.push(env.DB.prepare('DELETE FROM auto_deposit_test_runs'));
+  }
+  const results = await env.DB.batch<{ meta?: { changes?: number } }>(stmts);
+  return {
+    ok: true,
+    deleted_locks: Number(results[0]?.meta?.changes || 0),
+    deleted_wallet_transactions: Number(results[1]?.meta?.changes || 0),
+    deleted_deposits: Number(results[2]?.meta?.changes || 0),
+    deleted_notifications: Number(results[3]?.meta?.changes || 0),
+    reset_users_count: Number(results[4]?.meta?.changes || 0),
+    deleted_test_runs: options?.clearRuns ? Number(results[5]?.meta?.changes || 0) : 0,
+  };
+}
+
+async function buildWorkerAdminSandboxBundle(env: Env) {
+  const [config, stats, testRuns, methodsRes, usersRes, recentTestRes] = await Promise.all([
+    getWorkerAutoDepositSandboxConfig(env),
+    getWorkerAutoDepositSandboxStats(env),
+    listWorkerAutoDepositTestRuns(env, 12),
+    env.DB.prepare('SELECT * FROM payment_methods ORDER BY sort_order ASC, id ASC').all<Record<string, unknown>>(),
+    env.DB.prepare(
+      'SELECT id, username, full_name, email, role, balance_usd, COALESCE(sandbox_balance_usd, 0) as sandbox_balance_usd FROM users WHERE is_active = 1 ORDER BY id ASC LIMIT 100'
+    ).all(),
+    env.DB.prepare(
+      `SELECT d.*, u.username, u.full_name
+       FROM deposits d
+       JOIN users u ON u.id = d.user_id
+       WHERE COALESCE(d.is_test, 0) = 1
+       ORDER BY d.id DESC LIMIT 30`
+    ).all(),
+  ]);
+
+  return {
+    config,
+    stats,
+    test_runs: testRuns,
+    payment_methods: methodsRes.results.map((m) => sanitizeWorkerDepositMethodForAdmin(m)),
+    users: usersRes.results,
+    recent_test_deposits: recentTestRes.results,
+  };
+}
+
 async function ensureWorkerD1Ready(env: Env): Promise<void> {
   if (workerDbReady || !env.DB) return;
   try {
@@ -4770,6 +7749,7 @@ async function ensureWorkerD1Ready(env: Env): Promise<void> {
     await ensureWorkerTableColumn(env, 'users', 'pin_enabled', 'INTEGER NOT NULL DEFAULT 0');
     await ensureWorkerTableColumn(env, 'users', 'pin_hash', "TEXT NOT NULL DEFAULT ''");
     await ensureWorkerTableColumn(env, 'users', 'balance_usd', 'REAL NOT NULL DEFAULT 0.0');
+    await ensureWorkerTableColumn(env, 'users', 'sandbox_balance_usd', 'REAL NOT NULL DEFAULT 0.0');
     await ensureWorkerTableColumn(env, 'users', 'debit_balance_usd', 'REAL NOT NULL DEFAULT 0.0');
     await ensureWorkerTableColumn(env, 'users', 'debit_enabled', 'INTEGER NOT NULL DEFAULT 0');
     await ensureWorkerTableColumn(env, 'users', 'debit_limit_usd', 'REAL NOT NULL DEFAULT 0.0');
@@ -4778,6 +7758,10 @@ async function ensureWorkerD1Ready(env: Env): Promise<void> {
     await ensureWorkerTableColumn(env, 'users', 'referral_code', "TEXT NOT NULL DEFAULT ''");
     await ensureWorkerTableColumn(env, 'users', 'referred_by_id', 'INTEGER');
     await ensureWorkerTableColumn(env, 'users', 'preferred_currency', "TEXT NOT NULL DEFAULT 'USD'");
+    await ensureWorkerTableColumn(env, 'users', 'telegram_chat_id', "TEXT NOT NULL DEFAULT ''");
+    await ensureWorkerTableColumn(env, 'users', 'telegram_username', "TEXT NOT NULL DEFAULT ''");
+    await ensureWorkerTableColumn(env, 'users', 'telegram_link_token', "TEXT NOT NULL DEFAULT ''");
+    await ensureWorkerTableColumn(env, 'users', 'telegram_notify_enabled', 'INTEGER NOT NULL DEFAULT 1');
     await ensureWorkerTableColumn(env, 'users', 'api_enabled', 'INTEGER NOT NULL DEFAULT 0');
     await ensureWorkerTableColumn(env, 'users', 'api_token', 'TEXT');
     await ensureWorkerTableColumn(env, 'users', 'is_active', 'INTEGER NOT NULL DEFAULT 1');
@@ -4897,6 +7881,48 @@ async function ensureWorkerD1Ready(env: Env): Promise<void> {
     await ensureWorkerTableColumn(env, 'wallet_transactions', 'proof_url', "TEXT NOT NULL DEFAULT ''");
     await ensureWorkerTableColumn(env, 'wallet_transactions', 'custom_fields_json', "TEXT NOT NULL DEFAULT '{}'");
     await ensureWorkerTableColumn(env, 'wallet_transactions', 'discount_applied_usd', 'REAL NOT NULL DEFAULT 0.0');
+    await ensureWorkerTableColumn(env, 'wallet_transactions', 'is_test', 'INTEGER NOT NULL DEFAULT 0');
+    await ensureWorkerTableColumn(env, 'deposits', 'is_test', 'INTEGER NOT NULL DEFAULT 0');
+    await ensureWorkerTableColumn(env, 'verified_deposit_transactions', 'is_test', 'INTEGER NOT NULL DEFAULT 0');
+    await ensureWorkerTableColumn(env, 'notifications', 'is_test', 'INTEGER NOT NULL DEFAULT 0');
+    await env.DB.prepare('CREATE INDEX IF NOT EXISTS idx_wallet_tx_is_test ON wallet_transactions(is_test, id DESC)').run().catch(() => null);
+    await env.DB.prepare('CREATE INDEX IF NOT EXISTS idx_verified_tx_is_test ON verified_deposit_transactions(is_test)').run().catch(() => null);
+    await env.DB.prepare(
+      `CREATE TABLE IF NOT EXISTS auto_deposit_test_runs (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        triggered_by_user_id INTEGER,
+        method_id INTEGER,
+        method_name TEXT NOT NULL DEFAULT '',
+        provider TEXT NOT NULL DEFAULT 'shamcash',
+        mode TEXT NOT NULL DEFAULT 'suite',
+        overall_status TEXT NOT NULL DEFAULT 'passed',
+        passed_count INTEGER NOT NULL DEFAULT 0,
+        failed_count INTEGER NOT NULL DEFAULT 0,
+        duration_ms INTEGER NOT NULL DEFAULT 0,
+        report_json TEXT NOT NULL DEFAULT '{}',
+        created_at TEXT NOT NULL DEFAULT (datetime('now'))
+      )`
+    ).run().catch(() => null);
+    await env.DB.prepare('CREATE INDEX IF NOT EXISTS idx_auto_deposit_test_runs_created ON auto_deposit_test_runs(created_at DESC)').run().catch(() => null);
+    await env.DB.prepare(
+      `CREATE TABLE IF NOT EXISTS smart_alert_logs (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        alert_type TEXT NOT NULL,
+        severity TEXT NOT NULL DEFAULT 'info',
+        target_channel TEXT NOT NULL DEFAULT 'telegram_admin',
+        provider_id INTEGER,
+        order_id INTEGER,
+        user_id INTEGER,
+        title TEXT NOT NULL,
+        message TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'sent',
+        error_text TEXT NOT NULL DEFAULT '',
+        dedupe_key TEXT NOT NULL DEFAULT '',
+        created_at TEXT NOT NULL DEFAULT (datetime('now'))
+      )`
+    ).run().catch(() => null);
+    await env.DB.prepare('CREATE INDEX IF NOT EXISTS idx_smart_alerts_dedupe_time ON smart_alert_logs(dedupe_key, created_at)').run().catch(() => null);
+    await env.DB.prepare('CREATE INDEX IF NOT EXISTS idx_smart_alerts_created ON smart_alert_logs(created_at DESC)').run().catch(() => null);
 
     await env.DB.prepare(
       `CREATE TABLE IF NOT EXISTS provider_pull_checkpoints (
@@ -5873,6 +8899,110 @@ export default {
       return jsonResponse({ user: updated ? await sanitizeWorkerUser(updated, env) : null });
     }
 
+    // ==================== USER TELEGRAM NOTIFICATIONS ====================
+    if (url.pathname === '/api/user/telegram' && request.method === 'GET') {
+      const sessionUser = await resolveSessionUser(request, env);
+      if (!sessionUser) return jsonResponse({ error: 'Authentication required' }, 401);
+      const [flags, linkToken] = await Promise.all([
+        getWorkerPublicSmartAlertsFlags(env),
+        getOrCreateWorkerUserTelegramLinkToken(env, sessionUser.id),
+      ]);
+      return jsonResponse({
+        enabled: flags.customer_telegram_notify_enabled,
+        bot_username: flags.telegram_bot_username,
+        telegram_chat_id: sessionUser.telegram_chat_id || '',
+        telegram_username: sessionUser.telegram_username || '',
+        telegram_notify_enabled:
+          sessionUser.telegram_notify_enabled === undefined ? true : Boolean(sessionUser.telegram_notify_enabled),
+        link_token: linkToken,
+      });
+    }
+
+    if (url.pathname === '/api/user/telegram' && request.method === 'PATCH') {
+      const sessionUser = await resolveSessionUser(request, env);
+      if (!sessionUser) return jsonResponse({ error: 'Authentication required' }, 401);
+      const body = (await request.json().catch(() => ({}))) as Record<string, unknown>;
+      const hasChatField = body.telegram_chat_id !== undefined;
+      const rawChat = hasChatField
+        ? String(body.telegram_chat_id || '').trim()
+        : sessionUser.telegram_chat_id || '';
+      if (hasChatField && rawChat && !isValidWorkerTelegramChatId(rawChat)) {
+        return jsonResponse(
+          { error: 'معرف Telegram Chat ID غير صالح (يجب أن يتكون من أرقام فقط مثل 123456789)' },
+          400
+        );
+      }
+
+      const nextNotifyEnabled =
+        body.telegram_notify_enabled !== undefined
+          ? body.telegram_notify_enabled
+            ? 1
+            : 0
+          : sessionUser.telegram_notify_enabled ?? 1;
+
+      const nextUsername = hasChatField && !rawChat ? '' : sessionUser.telegram_username || '';
+      await env.DB.prepare(
+        'UPDATE users SET telegram_chat_id = ?, telegram_username = ?, telegram_notify_enabled = ? WHERE id = ?'
+      )
+        .bind(rawChat, nextUsername, nextNotifyEnabled, sessionUser.id)
+        .run();
+
+      const updated = await env.DB.prepare('SELECT * FROM users WHERE id = ?')
+        .bind(sessionUser.id)
+        .first<WorkerUserRow>();
+      return jsonResponse({ ok: true, user: updated ? await sanitizeWorkerUser(updated, env) : null });
+    }
+
+    if (url.pathname === '/api/user/telegram/sync' && request.method === 'POST') {
+      const sessionUser = await resolveSessionUser(request, env);
+      if (!sessionUser) return jsonResponse({ error: 'Authentication required' }, 401);
+      const outcome = await syncWorkerUserTelegramLinkFromUpdates(env, sessionUser.id);
+      const updated = await env.DB.prepare('SELECT * FROM users WHERE id = ?')
+        .bind(sessionUser.id)
+        .first<WorkerUserRow>();
+      const sanitizedUser = updated ? await sanitizeWorkerUser(updated, env) : null;
+      if (!outcome.linked) {
+        return jsonResponse(
+          {
+            ok: false,
+            linked: false,
+            error: outcome.error || 'لم يتم العثور على رسالة الربط بعد',
+            user: sanitizedUser,
+          },
+          400
+        );
+      }
+      return jsonResponse({
+        ok: true,
+        linked: true,
+        chat_id: outcome.chat_id,
+        username: outcome.username || '',
+        user: sanitizedUser,
+      });
+    }
+
+    if (url.pathname === '/api/user/telegram/test' && request.method === 'POST') {
+      const sessionUser = await resolveSessionUser(request, env);
+      if (!sessionUser) return jsonResponse({ error: 'Authentication required' }, 401);
+      const cfg = await getWorkerSmartAlertsConfig(env);
+      if (!cfg.enabled || !cfg.customer_order_notify_enabled || !cfg.bot_token) {
+        return jsonResponse({ error: 'إشعارات العملاء عبر تيليجرام غير مفعّلة حالياً من الإدارة' }, 400);
+      }
+      const chatId = String(sessionUser.telegram_chat_id || '').trim();
+      if (!isValidWorkerTelegramChatId(chatId)) {
+        return jsonResponse({ error: 'يرجى ربط حساب تيليجرام أو إدخال Chat ID أولاً' }, 400);
+      }
+      const sent = await sendWorkerTelegramMessage(
+        cfg.bot_token,
+        chatId,
+        `🔔 رسالة تجريبية من JOZEF CARD\nمرحباً ${sessionUser.full_name || sessionUser.username}، ستصلك إشعارات حالة طلباتك هنا فورياً.`
+      );
+      if (!sent.ok) {
+        return jsonResponse({ error: sent.error || 'تعذر إرسال الرسالة التجريبية عبر تيليجرام' }, 502);
+      }
+      return jsonResponse({ ok: true });
+    }
+
     // ==================== BOOTSTRAP & PUBLIC STOREFRONT ====================
     if (url.pathname === '/api/bootstrap' && request.method === 'GET') {
       const sessionUser = await resolveSessionUser(request, env);
@@ -5913,11 +9043,14 @@ export default {
 
       const unreadNotifs = sessionUser
         ? await env.DB.prepare(
-            'SELECT COUNT(*) as cnt FROM notifications WHERE (user_id IS NULL OR user_id = ?) AND is_read = 0'
+            'SELECT COUNT(*) as cnt FROM notifications WHERE (user_id IS NULL OR user_id = ?) AND is_read = 0 AND COALESCE(is_test, 0) = 0'
           )
             .bind(sessionUser.id)
             .first<{ cnt: number }>()
         : { cnt: 0 };
+
+      const publicAlertFlags = await getWorkerPublicSmartAlertsFlags(env);
+      const sandboxCfg = await getWorkerAutoDepositSandboxConfig(env);
 
       settings.theme_colors_json = {
         ...DEFAULT_THEME_COLORS,
@@ -5930,8 +9063,13 @@ export default {
         String(settings.google_client_id || '').trim() ||
         DEFAULT_GOOGLE_CLIENT_ID;
       settings.r2_public_url = sanitizeWorkerR2PublicUrl(env.R2_PUBLIC_URL);
+      settings.customer_telegram_notify_enabled = publicAlertFlags.customer_telegram_notify_enabled;
+      settings.telegram_bot_username = publicAlertFlags.telegram_bot_username;
+      settings.auto_deposit_simulation_active = Boolean(sandboxCfg.env_forced);
       delete settings.sam_api_key;
       delete settings.sam_api_token;
+      delete settings[WORKER_SMART_ALERTS_SETTINGS_KEY];
+      delete settings[WORKER_AUTO_DEPOSIT_SANDBOX_SETTINGS_KEY];
 
       const safeMethods = pmRes.results.map((m) => sanitizeWorkerDepositMethodForClient(m as Record<string, unknown>));
 
@@ -6306,7 +9444,7 @@ export default {
       const sessionUser = await resolveSessionUser(request, env);
       if (!sessionUser) return jsonResponse({ error: 'Authentication required' }, 401);
       const txRes = await env.DB.prepare(
-        'SELECT * FROM wallet_transactions WHERE user_id = ? ORDER BY id DESC LIMIT 250'
+        'SELECT * FROM wallet_transactions WHERE user_id = ? AND COALESCE(is_test, 0) = 0 ORDER BY id DESC LIMIT 250'
       )
         .bind(sessionUser.id)
         .all<{ type: string; status: string; amount_usd: number }>();
@@ -6344,7 +9482,7 @@ export default {
         `SELECT d.*, dm.name_ar as method_name_ar, dm.name_en as method_name_en, dm.image_url as method_image_url
          FROM deposits d
          LEFT JOIN payment_methods dm ON dm.id = d.deposit_method_id
-         WHERE d.user_id = ?
+         WHERE d.user_id = ? AND COALESCE(d.is_test, 0) = 0
          ORDER BY d.id DESC LIMIT 100`
       )
         .bind(sessionUser.id)
@@ -6477,6 +9615,44 @@ export default {
         const samIdentifier = creds.walletId;
         const verifyMode = String(methodRow.sam_verify_mode || 'both').trim().toLowerCase();
 
+        if (samMode === 'transaction') {
+          const sandboxCfg = await getWorkerAutoDepositSandboxConfig(env);
+          const useDryRun =
+            sandboxCfg.env_forced ||
+            (sessionUser.role === 'admin' && body.dry_run === true && sandboxCfg.enabled);
+
+          const result = await processWorkerAutoDepositTransactionVerification(env, {
+            userId: sessionUser.id,
+            methodRow,
+            referenceCodeRaw: referenceCode,
+            localAmountInput: localAmount,
+            usdAmountInput: cleanGrossAmount,
+            currencyCodeInput: depositCurrency,
+            customFields: cleanedCustomFields,
+            note,
+            proofUrl,
+            routeTag: 'POST /api/deposits',
+            dryRun: useDryRun,
+          });
+
+          if (!result.ok) {
+            return jsonResponse({ error: result.message }, result.status);
+          }
+
+          return jsonResponse(
+            {
+              ok: true,
+              verified: true,
+              is_test: result.isTest,
+              message: result.message,
+              transaction: result.transaction,
+              deposit: result.deposit,
+              user: result.user,
+            },
+            201
+          );
+        }
+
         if (!samToken || !samIdentifier) {
           recordWorkerSamVerifyDiagnostic({
             route: 'POST /api/deposits',
@@ -6493,233 +9669,6 @@ export default {
               : 'معرف محفظة Sam API غير مهيأ لهذه الوسيلة',
           });
           return jsonResponse({ error: WORKER_PUBLIC_DEPOSIT_NOT_FOUND_AR }, 400);
-        }
-
-        if (samMode === 'transaction') {
-          const normalizedRef = normalizeWorkerSamTransactionRef(referenceCode).slice(0, 120);
-          if (verifyMode === 'invoice') {
-            return jsonResponse({ error: 'هذه الوسيلة مخصصة للدفع عبر رابط الفاتورة فقط' }, 400);
-          }
-          if (!normalizedRef) {
-            return jsonResponse({ error: 'يرجى إدخال رقم العملية / المرجع للتحقق' }, 400);
-          }
-          referenceCode = normalizedRef;
-          if (await hasExistingWorkerVerifiedDeposit(env, { referenceCode, methodId: paymentMethodId })) {
-            recordWorkerSamVerifyDiagnostic({
-              route: 'POST /api/deposits',
-              provider: samProvider,
-              identifier: samIdentifier,
-              methodId: paymentMethodId,
-              transactionRef: referenceCode,
-              expectedAmount: localAmount,
-              expectedCurrency: depositCurrency,
-              outcome: 'duplicate',
-              reasonCode: 'ALREADY_VERIFIED',
-              reasonText: `رقم العملية ${referenceCode} مستخدم ومقفل مسبقاً في verified_deposit_transactions`,
-            });
-            return jsonResponse({ error: 'تم التحقق من رقم العملية هذا واستخدامه مسبقاً' }, 409);
-          }
-
-          try {
-            const txs = await fetchWorkerSamIncomingTransactions({
-              token: samToken,
-              provider: samProvider,
-              identifier: samIdentifier,
-            });
-            const inspection = inspectWorkerSamTransactionMatch(txs, referenceCode, localAmount, depositCurrency);
-            const matched = inspection.matched;
-            if (!matched) {
-              recordWorkerSamVerifyDiagnostic({
-                route: 'POST /api/deposits',
-                provider: samProvider,
-                identifier: samIdentifier,
-                methodId: paymentMethodId,
-                transactionRef: referenceCode,
-                expectedAmount: localAmount,
-                expectedCurrency: depositCurrency,
-                outcome: 'failed',
-                reasonCode: inspection.reasonCode,
-                reasonText: inspection.reasonText,
-                txCount: inspection.txCount,
-              });
-              return jsonResponse({ error: WORKER_PUBLIC_DEPOSIT_NOT_FOUND_AR }, 400);
-            }
-
-            const finalTxId = normalizeWorkerSamTransactionRef(matched.id || matched.transactionRef || referenceCode) || referenceCode;
-            if (await hasExistingWorkerVerifiedDeposit(env, { referenceCode, samTxId: finalTxId, methodId: paymentMethodId })) {
-              recordWorkerSamVerifyDiagnostic({
-                route: 'POST /api/deposits',
-                provider: samProvider,
-                identifier: samIdentifier,
-                methodId: paymentMethodId,
-                transactionRef: referenceCode,
-                expectedAmount: localAmount,
-                expectedCurrency: depositCurrency,
-                outcome: 'duplicate',
-                reasonCode: 'ALREADY_VERIFIED',
-                reasonText: `الحوالة ${finalTxId} مستخدمة ومقفلة مسبقاً`,
-                txCount: inspection.txCount,
-              });
-              return jsonResponse({ error: 'تم التحقق من هذه الحوالة وإيداع قيمتها مسبقاً' }, 409);
-            }
-
-            const totalCreditUsd = commission.totalCreditUsd;
-            await env.DB.batch([
-              env.DB.prepare(
-                `INSERT INTO verified_deposit_transactions (
-                  transaction_ref, sam_tx_id, deposit_method_id, user_id, deposit_id,
-                  original_amount, currency, fee_percent, fee_amount_usd, net_amount_usd, status
-                ) VALUES (?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, 'verified')`
-              ).bind(
-                referenceCode,
-                finalTxId,
-                paymentMethodId,
-                sessionUser.id,
-                localAmount,
-                depositCurrency,
-                commission.feePercent,
-                commission.feeAmountUsd,
-                cleanAmount
-              ),
-              env.DB.prepare(
-                `INSERT INTO deposits (user_id, deposit_method_id, payment_method, amount_usd, deposit_currency, local_amount, exchange_rate_used, fee_percent, fee_amount_usd, gross_amount_usd, sam_tx_id, sam_status, reference_code, note, proof_url, custom_fields_json, discount_applied_usd, status, reviewed_at)
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'paid', ?, ?, ?, ?, ?, 'approved', datetime('now'))`
-              ).bind(
-                sessionUser.id,
-                paymentMethodId,
-                paymentMethod,
-                cleanAmount,
-                depositCurrency,
-                localAmount,
-                rateUsed,
-                commission.feePercent,
-                commission.feeAmountUsd,
-                commission.grossAmountUsd,
-                finalTxId,
-                referenceCode,
-                note || 'تحقق تلقائي فوري من الحوالة',
-                proofUrl,
-                customFieldsJson,
-                discountAppliedUsd
-              ),
-              env.DB.prepare(
-                `INSERT INTO wallet_transactions (user_id, type, amount_usd, deposit_currency, local_amount, exchange_rate_used, fee_percent, fee_amount_usd, gross_amount_usd, sam_tx_id, sam_status, payment_method, reference_code, status, note, deposit_id, proof_url, custom_fields_json, discount_applied_usd)
-                 VALUES (?, 'deposit', ?, ?, ?, ?, ?, ?, ?, ?, 'paid', ?, ?, 'approved', ?, (SELECT MAX(id) FROM deposits WHERE user_id = ? AND sam_tx_id = ?), ?, ?, ?)`
-              ).bind(
-                sessionUser.id,
-                cleanAmount,
-                depositCurrency,
-                localAmount,
-                rateUsed,
-                commission.feePercent,
-                commission.feeAmountUsd,
-                commission.grossAmountUsd,
-                finalTxId,
-                paymentMethod,
-                referenceCode,
-                note || 'تحقق تلقائي فوري من الحوالة',
-                sessionUser.id,
-                finalTxId,
-                proofUrl,
-                customFieldsJson,
-                discountAppliedUsd
-              ),
-              env.DB.prepare(
-                `UPDATE deposits
-                 SET wallet_tx_id = (SELECT MAX(id) FROM wallet_transactions WHERE user_id = ?1 AND sam_tx_id = ?2)
-                 WHERE id = (SELECT MAX(id) FROM deposits WHERE user_id = ?1 AND sam_tx_id = ?2)`
-              ).bind(sessionUser.id, finalTxId),
-              env.DB.prepare(
-                `UPDATE verified_deposit_transactions
-                 SET deposit_id = (SELECT MAX(id) FROM deposits WHERE user_id = ?1 AND sam_tx_id = ?2)
-                 WHERE transaction_ref = ?3 AND deposit_method_id = ?4`
-              ).bind(sessionUser.id, finalTxId, referenceCode, paymentMethodId),
-              env.DB.prepare(
-                `UPDATE users
-                 SET
-                   balance_usd = ROUND(balance_usd + MAX(0.0, ?1 - MIN(MAX(0.0, COALESCE(debit_balance_usd, 0)), ?1)), 4),
-                   debit_balance_usd = ROUND(MAX(0.0, COALESCE(debit_balance_usd, 0) - MIN(MAX(0.0, COALESCE(debit_balance_usd, 0)), ?1)), 4)
-                 WHERE id = ?2`
-              ).bind(totalCreditUsd, sessionUser.id),
-              env.DB.prepare('INSERT INTO notifications (user_id, title, message, is_read) VALUES (?, ?, ?, 0)').bind(
-                sessionUser.id,
-                'تمت إضافة الرصيد بنجاح ✅',
-                `تم تأكيد الحوالة (${referenceCode}) عبر ${paymentMethod} وإضافة $${formatWorkerUsdText(totalCreditUsd)} إلى رصيدك بنجاح${commission.feePercent > 0 ? ` (بعد خصم عمولة ${commission.feePercent}%)` : ''}.`
-              ),
-            ]);
-
-            recordWorkerSamVerifyDiagnostic({
-              route: 'POST /api/deposits',
-              provider: samProvider,
-              identifier: samIdentifier,
-              methodId: paymentMethodId,
-              transactionRef: referenceCode,
-              expectedAmount: localAmount,
-              expectedCurrency: depositCurrency,
-              outcome: 'matched',
-              reasonCode: 'MATCHED',
-              reasonText: inspection.reasonText,
-              txCount: inspection.txCount,
-              netAmountUsd: totalCreditUsd,
-            });
-
-            const deposit = await env.DB.prepare(
-              "SELECT * FROM deposits WHERE user_id = ? AND sam_tx_id = ? AND status = 'approved' ORDER BY id DESC LIMIT 1"
-            )
-              .bind(sessionUser.id, finalTxId)
-              .first();
-            const tx = await env.DB.prepare(
-              "SELECT * FROM wallet_transactions WHERE user_id = ? AND sam_tx_id = ? AND status = 'approved' ORDER BY id DESC LIMIT 1"
-            )
-              .bind(sessionUser.id, finalTxId)
-              .first();
-            const updatedUser = await env.DB.prepare('SELECT * FROM users WHERE id = ?')
-              .bind(sessionUser.id)
-              .first<WorkerUserRow>();
-            return jsonResponse(
-              {
-                ok: true,
-                verified: true,
-                message: WORKER_PUBLIC_DEPOSIT_VERIFIED_AR,
-                transaction: tx,
-                deposit,
-                user: updatedUser ? await sanitizeWorkerUser(updatedUser, env) : undefined,
-              },
-              201
-            );
-          } catch (err) {
-            if (isWorkerUniqueConstraintError(err)) {
-              recordWorkerSamVerifyDiagnostic({
-                route: 'POST /api/deposits',
-                provider: samProvider,
-                identifier: samIdentifier,
-                methodId: paymentMethodId,
-                transactionRef: referenceCode,
-                expectedAmount: localAmount,
-                expectedCurrency: depositCurrency,
-                outcome: 'duplicate',
-                reasonCode: 'UNIQUE_CONSTRAINT',
-                reasonText: 'محاولة إعادة استخدام حوالة مقفلة مسبقاً (D1 unique constraint)',
-              });
-              return jsonResponse({ error: 'تم التحقق من هذه الحوالة وإيداع قيمتها مسبقاً' }, 409);
-            }
-            const diag = toWorkerSamDiagnosticError(err);
-            recordWorkerSamVerifyDiagnostic({
-              route: 'POST /api/deposits',
-              provider: samProvider,
-              identifier: samIdentifier,
-              methodId: paymentMethodId,
-              transactionRef: referenceCode,
-              expectedAmount: localAmount,
-              expectedCurrency: depositCurrency,
-              outcome: 'error',
-              reasonCode: diag.code,
-              reasonText: diag.upstream_message ? `${diag.message} (${diag.upstream_message})` : diag.message,
-              samStatus: diag.status,
-              samCode: diag.code,
-            });
-            return jsonResponse({ error: WORKER_PUBLIC_DEPOSIT_NOT_FOUND_AR }, 400);
-          }
         }
 
         if (verifyMode === 'transaction') {
@@ -6879,15 +9828,10 @@ export default {
       if (!sessionUser) return jsonResponse({ error: 'Authentication required' }, 401);
       const body = (await request.json().catch(() => ({}))) as Record<string, unknown>;
       const methodId = Number(body.methodId ?? body.paymentMethodId ?? body.deposit_method_id ?? body.payment_method_id ?? 0);
-      const transactionRef = normalizeWorkerSamTransactionRef(body.transactionRef ?? body.reference_code ?? body.txId ?? body.reference ?? '')
-        .slice(0, 120);
+      const transactionRef = body.transactionRef ?? body.reference_code ?? body.txId ?? body.reference ?? '';
       const note = String(body.note || '').trim().slice(0, 300);
       const customFieldsRaw =
         body.custom_fields && typeof body.custom_fields === 'object' ? (body.custom_fields as Record<string, unknown>) : {};
-
-      if (!transactionRef) {
-        return jsonResponse({ error: 'يرجى إدخال رقم العملية / المرجع للتحقق' }, 400);
-      }
 
       let methodRow: Record<string, unknown> | null = null;
       if (methodId > 0) {
@@ -6900,336 +9844,40 @@ export default {
         ).first<Record<string, unknown>>();
       }
 
-      if (methodRow && String(methodRow.sam_verify_mode || 'both').trim().toLowerCase() === 'invoice') {
-        return jsonResponse({ error: 'هذه الوسيلة مخصصة للدفع عبر رابط الفاتورة فقط' }, 400);
+      const sandboxCfg = await getWorkerAutoDepositSandboxConfig(env);
+      const useDryRun =
+        sandboxCfg.env_forced ||
+        (sessionUser.role === 'admin' && body.dry_run === true && sandboxCfg.enabled);
+
+      const result = await processWorkerAutoDepositTransactionVerification(env, {
+        userId: sessionUser.id,
+        methodRow,
+        referenceCodeRaw: transactionRef,
+        localAmountInput: body.originalAmount ?? body.local_amount ?? body.amount,
+        usdAmountInput: body.amount_usd,
+        currencyCodeInput: body.currency_code,
+        customFields: customFieldsRaw,
+        note,
+        routeTag: 'POST /api/deposits/verify',
+        dryRun: useDryRun,
+      });
+
+      if (!result.ok) {
+        return jsonResponse({ error: result.message }, result.status);
       }
 
-      const depositCurrency = String(methodRow?.currency_code || body.currency_code || 'USD').trim().toUpperCase() || 'USD';
-      const rateUsed = await resolveWorkerCurrencyRate(env, depositCurrency);
-      const rawOriginalInput = parseWorkerDecimal(body.originalAmount ?? body.local_amount ?? body.amount ?? 0);
-      const rawUsdFallback = parseWorkerDecimal(body.amount_usd ?? 0);
-
-      let originalLocalAmount = 0;
-      let grossAmountUsd = 0;
-      if (Number.isFinite(rawOriginalInput) && rawOriginalInput > 0) {
-        originalLocalAmount = roundWorkerDecimal(rawOriginalInput, 4);
-        grossAmountUsd = roundWorkerDecimal(originalLocalAmount / rateUsed, 4);
-      } else if (Number.isFinite(rawUsdFallback) && rawUsdFallback > 0) {
-        grossAmountUsd = roundWorkerDecimal(rawUsdFallback, 4);
-        originalLocalAmount = roundWorkerDecimal(grossAmountUsd * rateUsed, 4);
-      }
-
-      if (!Number.isFinite(originalLocalAmount) || originalLocalAmount <= 0 || !Number.isFinite(grossAmountUsd) || grossAmountUsd <= 0) {
-        return jsonResponse({ error: 'يرجى إدخال المبلغ المحوّل بشكل صحيح' }, 400);
-      }
-
-      const cleanedCustomFields: Record<string, string> = {};
-      if (methodRow) {
-        const minAmt = Number(methodRow.min_amount_usd || 0.01);
-        const maxAmt = Math.max(minAmt, Number(methodRow.max_amount_usd || 50000));
-        if (grossAmountUsd < minAmt || grossAmountUsd > maxAmt) {
-          return jsonResponse({ error: `المبلغ المقابل بالدولار يجب أن يكون بين $${minAmt} و $${maxAmt}` }, 400);
-        }
-        let reqFields: Array<{ key?: string; label?: string; type?: string; required?: boolean }> = [];
-        try {
-          const parsed = JSON.parse(String(methodRow.required_fields_json || '[]'));
-          if (Array.isArray(parsed)) reqFields = parsed;
-        } catch {
-          reqFields = [];
-        }
-        for (const f of reqFields) {
-          const fKey = String(f.key || f.label || '').trim();
-          const fLabel = String(f.label || f.key || '').trim();
-          if (!fKey && !fLabel) continue;
-          const rawVal =
-            customFieldsRaw[fLabel] !== undefined
-              ? customFieldsRaw[fLabel]
-              : customFieldsRaw[fKey] !== undefined
-                ? customFieldsRaw[fKey]
-                : '';
-          const valStr = String(rawVal ?? '').trim().slice(0, 600);
-          if (f.required !== false && !valStr) {
-            return jsonResponse({ error: `يرجى تعبئة الحقل المطلوب: ${fLabel || fKey}` }, 400);
-          }
-          if (valStr && String(f.type || '').toLowerCase() === 'image' && !isSafeWorkerImageOrDataUrl(valStr)) {
-            return jsonResponse({ error: `رابط الصورة للحقل (${fLabel || fKey}) غير صالح` }, 400);
-          }
-          if (valStr) cleanedCustomFields[fLabel || fKey] = valStr;
-        }
-      }
-      for (const [k, v] of Object.entries(customFieldsRaw)) {
-        const cleanKey = String(k || '').trim().slice(0, 120);
-        const cleanVal = String(v ?? '').trim().slice(0, 600);
-        if (cleanKey && cleanVal && !Object.prototype.hasOwnProperty.call(cleanedCustomFields, cleanKey)) {
-          cleanedCustomFields[cleanKey] = cleanVal;
-        }
-      }
-
-      const effectiveMethodId = Number(methodRow?.id || methodId || 0);
-      const creds = await resolveWorkerSamCredentials(env, methodRow);
-      if (await hasExistingWorkerVerifiedDeposit(env, { referenceCode: transactionRef, methodId: effectiveMethodId })) {
-        recordWorkerSamVerifyDiagnostic({
-          route: 'POST /api/deposits/verify',
-          provider: creds.provider,
-          identifier: creds.walletId,
-          methodId: effectiveMethodId,
-          transactionRef,
-          expectedAmount: originalLocalAmount,
-          expectedCurrency: depositCurrency,
-          outcome: 'duplicate',
-          reasonCode: 'ALREADY_VERIFIED',
-          reasonText: `رقم العملية ${transactionRef} مستخدم ومقفل مسبقاً في verified_deposit_transactions`,
-        });
-        return jsonResponse({ error: 'تم التحقق من رقم العملية هذا واستخدامه مسبقاً' }, 409);
-      }
-
-      if (!creds.token || !creds.walletId) {
-        recordWorkerSamVerifyDiagnostic({
-          route: 'POST /api/deposits/verify',
-          provider: creds.provider,
-          identifier: creds.walletId,
-          methodId: effectiveMethodId,
-          transactionRef,
-          expectedAmount: originalLocalAmount,
-          expectedCurrency: depositCurrency,
-          outcome: 'error',
-          reasonCode: 'MISSING_CREDENTIALS',
-          reasonText: !creds.token
-            ? 'رمز Sam API Token غير مهيأ لهذه الوسيلة أو في الإعدادات'
-            : 'معرف محفظة Sam API غير مهيأ لهذه الوسيلة',
-        });
-        return jsonResponse({ error: WORKER_PUBLIC_DEPOSIT_NOT_FOUND_AR }, 400);
-      }
-
-      try {
-        const txs = await fetchWorkerSamIncomingTransactions({
-          token: creds.token,
-          provider: creds.provider,
-          identifier: creds.walletId,
-        });
-        const inspection = inspectWorkerSamTransactionMatch(txs, transactionRef, originalLocalAmount, depositCurrency);
-        const matched = inspection.matched;
-        if (!matched) {
-          recordWorkerSamVerifyDiagnostic({
-            route: 'POST /api/deposits/verify',
-            provider: creds.provider,
-            identifier: creds.walletId,
-            methodId: effectiveMethodId,
-            transactionRef,
-            expectedAmount: originalLocalAmount,
-            expectedCurrency: depositCurrency,
-            outcome: 'failed',
-            reasonCode: inspection.reasonCode,
-            reasonText: inspection.reasonText,
-            txCount: inspection.txCount,
-          });
-          return jsonResponse({ error: WORKER_PUBLIC_DEPOSIT_NOT_FOUND_AR }, 400);
-        }
-
-        const finalTxId = normalizeWorkerSamTransactionRef(matched.id || matched.transactionRef || transactionRef) || transactionRef;
-        if (await hasExistingWorkerVerifiedDeposit(env, { referenceCode: transactionRef, samTxId: finalTxId, methodId: effectiveMethodId })) {
-          recordWorkerSamVerifyDiagnostic({
-            route: 'POST /api/deposits/verify',
-            provider: creds.provider,
-            identifier: creds.walletId,
-            methodId: effectiveMethodId,
-            transactionRef,
-            expectedAmount: originalLocalAmount,
-            expectedCurrency: depositCurrency,
-            outcome: 'duplicate',
-            reasonCode: 'ALREADY_VERIFIED',
-            reasonText: `الحوالة ${finalTxId} مستخدمة ومقفلة مسبقاً`,
-            txCount: inspection.txCount,
-          });
-          return jsonResponse({ error: 'تم التحقق من هذه الحوالة وإيداع قيمتها مسبقاً' }, 409);
-        }
-
-        const commission = calculateWorkerDepositCommission({
-          grossAmountUsd,
-          feePercent: methodRow ? parseWorkerDecimal(methodRow.fee_percent || 0) : 0,
-          discountEnabled: Boolean(methodRow?.discount_enabled),
-          discountPercent: methodRow ? parseWorkerDecimal(methodRow.discount_percent || 0) : 0,
-        });
-        if (commission.netAmountUsd <= 0) {
-          recordWorkerSamVerifyDiagnostic({
-            route: 'POST /api/deposits/verify',
-            provider: creds.provider,
-            identifier: creds.walletId,
-            methodId: effectiveMethodId,
-            transactionRef,
-            expectedAmount: originalLocalAmount,
-            expectedCurrency: depositCurrency,
-            outcome: 'failed',
-            reasonCode: 'NET_AMOUNT_NON_POSITIVE',
-            reasonText: 'صافي المبلغ بعد خصم العمولة يساوي صفراً أو أقل',
-            txCount: inspection.txCount,
-          });
-          return jsonResponse({ error: WORKER_PUBLIC_DEPOSIT_NOT_FOUND_AR }, 400);
-        }
-
-        const paymentMethodName = String(
-          methodRow?.name_ar || methodRow?.name_en || body.payment_method || 'شحن محفظة تلقائي'
-        )
-          .trim()
-          .slice(0, 120);
-        const customFieldsJson = JSON.stringify(cleanedCustomFields);
-        const totalCreditUsd = commission.totalCreditUsd;
-
-        await env.DB.batch([
-          env.DB.prepare(
-            `INSERT INTO verified_deposit_transactions (
-              transaction_ref, sam_tx_id, deposit_method_id, user_id, deposit_id,
-              original_amount, currency, fee_percent, fee_amount_usd, net_amount_usd, status
-            ) VALUES (?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, 'verified')`
-          ).bind(
-            transactionRef,
-            finalTxId,
-            effectiveMethodId,
-            sessionUser.id,
-            originalLocalAmount,
-            depositCurrency,
-            commission.feePercent,
-            commission.feeAmountUsd,
-            commission.netAmountUsd
-          ),
-          env.DB.prepare(
-            `INSERT INTO deposits (user_id, deposit_method_id, payment_method, amount_usd, deposit_currency, local_amount, exchange_rate_used, fee_percent, fee_amount_usd, gross_amount_usd, sam_tx_id, sam_status, reference_code, note, proof_url, custom_fields_json, discount_applied_usd, status, reviewed_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'paid', ?, ?, '', ?, ?, 'approved', datetime('now'))`
-          ).bind(
-            sessionUser.id,
-            effectiveMethodId > 0 ? effectiveMethodId : null,
-            paymentMethodName,
-            commission.netAmountUsd,
-            depositCurrency,
-            originalLocalAmount,
-            rateUsed,
-            commission.feePercent,
-            commission.feeAmountUsd,
-            commission.grossAmountUsd,
-            finalTxId,
-            transactionRef,
-            note || 'تحقق تلقائي فوري من الحوالة',
-            customFieldsJson,
-            commission.discountAppliedUsd
-          ),
-          env.DB.prepare(
-            `INSERT INTO wallet_transactions (user_id, type, amount_usd, deposit_currency, local_amount, exchange_rate_used, fee_percent, fee_amount_usd, gross_amount_usd, sam_tx_id, sam_status, payment_method, reference_code, status, note, deposit_id, proof_url, custom_fields_json, discount_applied_usd)
-             VALUES (?, 'deposit', ?, ?, ?, ?, ?, ?, ?, ?, 'paid', ?, ?, 'approved', ?, (SELECT MAX(id) FROM deposits WHERE user_id = ? AND sam_tx_id = ?), '', ?, ?)`
-          ).bind(
-            sessionUser.id,
-            commission.netAmountUsd,
-            depositCurrency,
-            originalLocalAmount,
-            rateUsed,
-            commission.feePercent,
-            commission.feeAmountUsd,
-            commission.grossAmountUsd,
-            finalTxId,
-            paymentMethodName,
-            transactionRef,
-            note || 'تحقق تلقائي فوري من الحوالة',
-            sessionUser.id,
-            finalTxId,
-            customFieldsJson,
-            commission.discountAppliedUsd
-          ),
-          env.DB.prepare(
-            `UPDATE deposits
-             SET wallet_tx_id = (SELECT MAX(id) FROM wallet_transactions WHERE user_id = ?1 AND sam_tx_id = ?2)
-             WHERE id = (SELECT MAX(id) FROM deposits WHERE user_id = ?1 AND sam_tx_id = ?2)`
-          ).bind(sessionUser.id, finalTxId),
-          env.DB.prepare(
-            `UPDATE verified_deposit_transactions
-             SET deposit_id = (SELECT MAX(id) FROM deposits WHERE user_id = ?1 AND sam_tx_id = ?2)
-             WHERE transaction_ref = ?3 AND deposit_method_id = ?4`
-          ).bind(sessionUser.id, finalTxId, transactionRef, effectiveMethodId),
-          env.DB.prepare(
-            `UPDATE users
-             SET
-               balance_usd = ROUND(balance_usd + MAX(0.0, ?1 - MIN(MAX(0.0, COALESCE(debit_balance_usd, 0)), ?1)), 4),
-               debit_balance_usd = ROUND(MAX(0.0, COALESCE(debit_balance_usd, 0) - MIN(MAX(0.0, COALESCE(debit_balance_usd, 0)), ?1)), 4)
-             WHERE id = ?2`
-          ).bind(totalCreditUsd, sessionUser.id),
-          env.DB.prepare('INSERT INTO notifications (user_id, title, message, is_read) VALUES (?, ?, ?, 0)').bind(
-            sessionUser.id,
-            'تمت إضافة الرصيد بنجاح ✅',
-            `تم تأكيد الحوالة (${transactionRef}) عبر ${paymentMethodName} وإضافة $${formatWorkerUsdText(totalCreditUsd)} إلى رصيدك بنجاح${commission.feePercent > 0 ? ` (بعد خصم عمولة ${commission.feePercent}%)` : ''}.`
-          ),
-        ]);
-
-        recordWorkerSamVerifyDiagnostic({
-          route: 'POST /api/deposits/verify',
-          provider: creds.provider,
-          identifier: creds.walletId,
-          methodId: effectiveMethodId,
-          transactionRef,
-          expectedAmount: originalLocalAmount,
-          expectedCurrency: depositCurrency,
-          outcome: 'matched',
-          reasonCode: 'MATCHED',
-          reasonText: inspection.reasonText,
-          txCount: inspection.txCount,
-          netAmountUsd: totalCreditUsd,
-        });
-
-        const deposit = await env.DB.prepare(
-          "SELECT * FROM deposits WHERE user_id = ? AND sam_tx_id = ? AND status = 'approved' ORDER BY id DESC LIMIT 1"
-        )
-          .bind(sessionUser.id, finalTxId)
-          .first();
-        const tx = await env.DB.prepare(
-          "SELECT * FROM wallet_transactions WHERE user_id = ? AND sam_tx_id = ? AND status = 'approved' ORDER BY id DESC LIMIT 1"
-        )
-          .bind(sessionUser.id, finalTxId)
-          .first();
-        const updatedUser = await env.DB.prepare('SELECT * FROM users WHERE id = ?')
-          .bind(sessionUser.id)
-          .first<WorkerUserRow>();
-
-        return jsonResponse(
-          {
-            ok: true,
-            verified: true,
-            message: WORKER_PUBLIC_DEPOSIT_VERIFIED_AR,
-            deposit,
-            transaction: tx,
-            user: updatedUser ? await sanitizeWorkerUser(updatedUser, env) : undefined,
-          },
-          201
-        );
-      } catch (err) {
-        if (isWorkerUniqueConstraintError(err)) {
-          recordWorkerSamVerifyDiagnostic({
-            route: 'POST /api/deposits/verify',
-            provider: creds.provider,
-            identifier: creds.walletId,
-            methodId: effectiveMethodId,
-            transactionRef,
-            expectedAmount: originalLocalAmount,
-            expectedCurrency: depositCurrency,
-            outcome: 'duplicate',
-            reasonCode: 'UNIQUE_CONSTRAINT',
-            reasonText: 'محاولة إعادة استخدام حوالة مقفلة مسبقاً (D1 unique constraint)',
-          });
-          return jsonResponse({ error: 'تم التحقق من هذه الحوالة وإيداع قيمتها مسبقاً' }, 409);
-        }
-        const diag = toWorkerSamDiagnosticError(err);
-        recordWorkerSamVerifyDiagnostic({
-          route: 'POST /api/deposits/verify',
-          provider: creds.provider,
-          identifier: creds.walletId,
-          methodId: effectiveMethodId,
-          transactionRef,
-          expectedAmount: originalLocalAmount,
-          expectedCurrency: depositCurrency,
-          outcome: 'error',
-          reasonCode: diag.code,
-          reasonText: diag.upstream_message ? `${diag.message} (${diag.upstream_message})` : diag.message,
-          samStatus: diag.status,
-          samCode: diag.code,
-        });
-        return jsonResponse({ error: WORKER_PUBLIC_DEPOSIT_NOT_FOUND_AR }, 400);
-      }
+      return jsonResponse(
+        {
+          ok: true,
+          verified: true,
+          is_test: result.isTest,
+          message: result.message,
+          deposit: result.deposit,
+          transaction: result.transaction,
+          user: result.user,
+        },
+        201
+      );
     }
 
     const depositCheckInvoiceMatch = /^\/api\/deposits\/(\d+)\/check-invoice$/.exec(url.pathname);
@@ -7554,7 +10202,7 @@ export default {
       const sessionUser = await resolveSessionUser(request, env);
       if (!sessionUser) return jsonResponse({ error: 'Authentication required' }, 401);
       const res = await env.DB.prepare(
-        'SELECT * FROM notifications WHERE user_id IS NULL OR user_id = ? ORDER BY id DESC LIMIT 100'
+        'SELECT * FROM notifications WHERE (user_id IS NULL OR user_id = ?) AND COALESCE(is_test, 0) = 0 ORDER BY id DESC LIMIT 100'
       )
         .bind(sessionUser.id)
         .all();
@@ -7685,6 +10333,8 @@ export default {
       }
 
       const settingsMap = await getWorkerSettingsMap(env);
+      delete settingsMap[WORKER_SMART_ALERTS_SETTINGS_KEY];
+      delete settingsMap[WORKER_AUTO_DEPOSIT_SANDBOX_SETTINGS_KEY];
       return jsonResponse({ settings: settingsMap });
     }
 
@@ -7857,7 +10507,7 @@ export default {
         customer_inputs?: Record<string, unknown>;
       };
       const productId = Number(body.product_id || 0);
-      const quantity = Math.floor(Number(body.quantity || 0));
+      const quantity = Number(body.quantity || 0);
       if (!productId || !Number.isFinite(quantity) || quantity <= 0) {
         return jsonResponse({ error: 'بيانات المنتج أو الكمية غير صالحة' }, 400);
       }
@@ -7883,6 +10533,9 @@ export default {
 
       if (!product) return jsonResponse({ error: 'المنتج غير متوفر حالياً' }, 404);
       if (Number(product.is_available ?? 1) !== 1) return jsonResponse({ error: 'المنتج غير متاح للشراء حالياً' }, 400);
+      if (product.product_type === 'stock' && (!Number.isInteger(quantity) || quantity < 1)) {
+        return jsonResponse({ error: 'منتجات المخزون التلقائي تتطلب كمية صحيحة بدون كسور' }, 400);
+      }
       const qtyCheck = validateWorkerProductQuantity(product, quantity, false);
       if (!qtyCheck.ok) {
         return jsonResponse({ error: qtyCheck.error || `الكمية يجب أن تكون بين ${product.min_qty} و ${product.max_qty}` }, 400);
@@ -7902,6 +10555,27 @@ export default {
           return jsonResponse({ error: `يرجى تعبئة الحقل المطلوب: ${field.label_ar || field.key}` }, 400);
         }
         if (val) cleanedInputs[field.key] = val.slice(0, 500);
+      }
+      for (const [rawKey, rawVal] of Object.entries(customerInputs)) {
+        const cleanKey = String(rawKey || '').trim().slice(0, 80);
+        const cleanVal = String(rawVal ?? '').trim().slice(0, 500);
+        if (cleanKey && cleanVal && !cleanedInputs[cleanKey]) {
+          cleanedInputs[cleanKey] = cleanVal;
+        }
+      }
+
+      const cooldown = await findWorkerActiveOrderCooldown(env, sessionUser.id, product.id, cleanedInputs, 40);
+      if (cooldown.active) {
+        return jsonResponse(
+          {
+            error: `يرجى الانتظار ${cooldown.retryAfterSeconds} ثانية قبل إعادة شحن نفس الباقة لنفس المعرّف`,
+            code: 'ORDER_COOLDOWN_ACTIVE',
+            retry_after_seconds: cooldown.retryAfterSeconds,
+            cooldown_seconds: 40,
+            cooldown_expires_in_ms: cooldown.expiresInMs,
+          },
+          429
+        );
       }
 
       const unitPrice = await getWorkerEffectivePrice(
@@ -8048,6 +10722,8 @@ export default {
 
       if (!autoCompleted && product.provider_id) {
         await dispatchWorkerOrderToExternalProvider(env, orderId);
+      } else if (autoCompleted) {
+        void notifyWorkerCustomerOrderTelegram(env, orderId).catch(() => null);
       }
 
       const createdOrder = await env.DB.prepare('SELECT * FROM orders WHERE id = ?').bind(orderId).first();
@@ -8296,10 +10972,10 @@ export default {
         return jsonResponse({ ok: false, error: 'Invalid provider ID' }, 400);
       }
       const prov = await env.DB.prepare(
-        'SELECT id, name, provider_type, auth_config_json, is_active FROM providers WHERE id = ?'
+        'SELECT id, name, api_token, provider_type, auth_config_json, is_active FROM providers WHERE id = ?'
       )
         .bind(providerId)
-        .first<{ id: number; name: string; provider_type?: string; auth_config_json?: string; is_active: number }>();
+        .first<{ id: number; name: string; api_token?: string; provider_type?: string; auth_config_json?: string; is_active: number }>();
       if (!prov || !prov.is_active) {
         return jsonResponse({ ok: false, error: 'Provider not found or inactive' }, 404);
       }
@@ -8443,6 +11119,14 @@ export default {
           profile = result.profile as unknown as Record<string, unknown>;
           connected = true;
           autoDetected = result.detected;
+          if (result.profile.balance !== null && result.profile.balance !== undefined) {
+            void notifyWorkerLowProviderBalance(env, {
+              providerId: createdId,
+              providerName: name,
+              balance: Number(result.profile.balance),
+              currency: result.profile.currency,
+            }).catch(() => null);
+          }
         } catch (err) {
           connectError = (err as Error).message || 'تعذر الاتصال التلقائي بالمزوّد';
           const failedProfile = {
@@ -8462,6 +11146,14 @@ export default {
             .catch(() => null);
           created = (await env.DB.prepare('SELECT * FROM providers WHERE id = ?').bind(createdId).first()) as typeof created;
           profile = failedProfile;
+          void notifyWorkerProviderIssueAlert(env, {
+            providerId: createdId,
+            providerName: name,
+            issueKind: isProviderRateLimitError(err)
+              ? 'rate_limit'
+              : classifyWorkerProviderErrorIssueKind('', connectError),
+            reason: connectError,
+          }).catch(() => null);
         }
       }
 
@@ -8560,6 +11252,14 @@ export default {
           profile = result.profile as unknown as Record<string, unknown>;
           connected = true;
           autoDetected = result.detected;
+          if (result.profile.balance !== null && result.profile.balance !== undefined) {
+            void notifyWorkerLowProviderBalance(env, {
+              providerId: id,
+              providerName: name,
+              balance: Number(result.profile.balance),
+              currency: result.profile.currency,
+            }).catch(() => null);
+          }
         } catch (err) {
           connectError = (err as Error).message || 'تعذر الاتصال التلقائي بالمزوّد';
           const failedProfile = {
@@ -8579,6 +11279,14 @@ export default {
             .catch(() => null);
           updated = (await env.DB.prepare('SELECT * FROM providers WHERE id = ?').bind(id).first()) as typeof updated;
           profile = failedProfile;
+          void notifyWorkerProviderIssueAlert(env, {
+            providerId: id,
+            providerName: name,
+            issueKind: isProviderRateLimitError(err)
+              ? 'rate_limit'
+              : classifyWorkerProviderErrorIssueKind('', connectError),
+            reason: connectError,
+          }).catch(() => null);
         }
       }
 
@@ -8635,6 +11343,14 @@ export default {
             .catch(() => null);
         }
         const updated = await env.DB.prepare('SELECT * FROM providers WHERE id = ?').bind(prov.id).first();
+        if (result.profile.balance !== null && result.profile.balance !== undefined) {
+          void notifyWorkerLowProviderBalance(env, {
+            providerId: prov.id,
+            providerName: prov.name,
+            balance: Number(result.profile.balance),
+            currency: result.profile.currency,
+          }).catch(() => null);
+        }
         return jsonResponse({
           ok: true,
           profile: result.profile,
@@ -8659,6 +11375,14 @@ export default {
           .bind(JSON.stringify(failedProfile), nowTs, prov.id)
           .run()
           .catch(() => null);
+        void notifyWorkerProviderIssueAlert(env, {
+          providerId: prov.id,
+          providerName: prov.name,
+          issueKind: isProviderRateLimitError(err)
+            ? 'rate_limit'
+            : classifyWorkerProviderErrorIssueKind('', errMsg),
+          reason: errMsg,
+        }).catch(() => null);
         const updated = await env.DB.prepare('SELECT * FROM providers WHERE id = ?').bind(prov.id).first();
         return jsonResponse({ error: errMsg, profile: failedProfile, provider: updated }, 502);
       }
@@ -10246,7 +12970,7 @@ export default {
          FROM wallet_transactions wt
          JOIN users u ON u.id = wt.user_id
          LEFT JOIN deposits d ON d.id = wt.deposit_id
-         WHERE wt.type = 'deposit'
+         WHERE wt.type = 'deposit' AND COALESCE(wt.is_test, 0) = 0
          ORDER BY wt.id DESC LIMIT 200`
       ).all();
       return jsonResponse({ recharges: res.results });
@@ -10258,7 +12982,7 @@ export default {
       if (sessionUser.role !== 'admin') return jsonResponse({ error: 'Forbidden' }, 403);
       const statusFilter = String(url.searchParams.get('status') || '').trim().toLowerCase();
       const q = String(url.searchParams.get('q') || '').trim().toLowerCase();
-      const whereParts = ['1=1'];
+      const whereParts = ['COALESCE(d.is_test, 0) = 0'];
       const params: string[] = [];
       if (['pending', 'approved', 'rejected'].includes(statusFilter)) {
         whereParts.push('d.status = ?');
@@ -10778,7 +13502,7 @@ export default {
         env.DB.prepare('SELECT COUNT(*) as c FROM orders').first<{ c: number }>(),
         env.DB.prepare("SELECT COUNT(*) as c FROM orders WHERE status IN ('pending', 'processing')").first<{ c: number }>(),
         env.DB.prepare('SELECT COUNT(*) as c FROM products WHERE is_active = 1 AND is_visible = 1').first<{ c: number }>(),
-        env.DB.prepare("SELECT COUNT(*) as c FROM wallet_transactions WHERE type = 'deposit' AND status = 'pending'").first<{ c: number }>(),
+        env.DB.prepare("SELECT COUNT(*) as c FROM wallet_transactions WHERE type = 'deposit' AND status = 'pending' AND COALESCE(is_test, 0) = 0").first<{ c: number }>(),
         env.DB.prepare("SELECT COUNT(*) as c FROM disputes WHERE status = 'pending'").first<{ c: number }>(),
         env.DB.prepare(
           'SELECT COALESCE(SUM(balance_usd), 0) as total_balance, COALESCE(SUM(debit_balance_usd), 0) as total_debit FROM users'
@@ -10863,8 +13587,15 @@ export default {
       const msgSettings =
         (settingsMap.order_messages_json as typeof DEFAULT_ORDER_MESSAGES) || DEFAULT_ORDER_MESSAGES;
 
+      const isFinalStatus = newStatus === 'completed' || newStatus === 'rejected';
+      const isFinalizingOpenOrder =
+        (order.status === 'pending' || order.status === 'processing') && isFinalStatus;
       let responseTimeSec = Number(body.response_time_sec ?? order.response_time_sec ?? 0);
-      if (newStatus === 'completed' && (!Number.isFinite(responseTimeSec) || responseTimeSec <= 0)) {
+      if (
+        isFinalStatus &&
+        body.response_time_sec === undefined &&
+        (isFinalizingOpenOrder || !Number.isFinite(responseTimeSec) || responseTimeSec <= 0)
+      ) {
         const createdMs = Date.parse(`${String(order.created_at || '').replace(' ', 'T')}Z`);
         responseTimeSec = Number.isFinite(createdMs)
           ? Math.max(1, Math.round((Date.now() - createdMs) / 1000))
@@ -10883,7 +13614,7 @@ export default {
       const ordUpd = await env.DB.prepare(
         `UPDATE orders
          SET status = ?, admin_note = ?, redeemed_code = ?, bonus_text = ?, api_order_id = ?, response_time_sec = ?,
-             completed_at = CASE WHEN ? = 'completed' THEN COALESCE(completed_at, datetime('now')) ELSE completed_at END
+             completed_at = CASE WHEN ? IN ('completed', 'rejected') THEN COALESCE(completed_at, datetime('now')) ELSE NULL END
          WHERE id = ? AND status = ?`
       )
         .bind(
@@ -10912,6 +13643,10 @@ export default {
             adminNote || msgSettings.default_reject_reply || 'استرجاع مبلغ طلب مرفوض'
           )
           .run();
+      }
+
+      if (Number(ordUpd.meta?.changes || 0) === 1 && (newStatus === 'completed' || newStatus === 'rejected')) {
+        void notifyWorkerCustomerOrderTelegram(env, orderId).catch(() => null);
       }
 
       const updated = await env.DB.prepare('SELECT * FROM orders WHERE id = ?').bind(orderId).first();
@@ -10971,14 +13706,23 @@ export default {
       if (!disp) return jsonResponse({ error: 'طلب الاعتراض غير موجود' }, 404);
 
       if (newStatus === 'accepted' && refundOrder) {
-        const ord = await env.DB.prepare('SELECT id, total_price_usd, status FROM orders WHERE id = ?')
+        const ord = await env.DB.prepare('SELECT id, total_price_usd, status, created_at, response_time_sec FROM orders WHERE id = ?')
           .bind(disp.order_id)
-          .first<{ id: number; total_price_usd: number; status: string }>();
+          .first<{ id: number; total_price_usd: number; status: string; created_at?: string; response_time_sec?: number }>();
         if (ord && ord.status !== 'rejected') {
+          const createdMs = Date.parse(`${String(ord.created_at || '').replace(' ', 'T')}Z`);
+          const elapsedSec = Number.isFinite(createdMs)
+            ? Math.max(1, Math.round((Date.now() - createdMs) / 1000))
+            : Math.max(1, Number(ord.response_time_sec || 1));
           const ordUpd = await env.DB.prepare(
-            "UPDATE orders SET status = ?, admin_note = ? WHERE id = ? AND status != 'rejected'"
+            `UPDATE orders
+             SET status = ?,
+                 admin_note = ?,
+                 response_time_sec = CASE WHEN response_time_sec <= 0 THEN ? ELSE response_time_sec END,
+                 completed_at = COALESCE(completed_at, datetime('now'))
+             WHERE id = ? AND status != 'rejected'`
           )
-            .bind('rejected', adminReply || 'تم قبول الاعتراض واسترجاع الرصيد', ord.id)
+            .bind('rejected', adminReply || 'تم قبول الاعتراض واسترجاع الرصيد', elapsedSec, ord.id)
             .run();
           if (Number(ordUpd.meta?.changes || 0) === 1) {
             await creditWorkerUserWalletWithDebtSettlement(env, disp.user_id, Number(ord.total_price_usd || 0));
@@ -11567,6 +14311,7 @@ export default {
         `SELECT n.*, u.username as target_username
          FROM notifications n
          LEFT JOIN users u ON u.id = n.user_id
+         WHERE COALESCE(n.is_test, 0) = 0
          ORDER BY n.id DESC LIMIT 100`
       ).all();
       return jsonResponse({ notifications: res.results });
@@ -11587,6 +14332,330 @@ export default {
         .bind(Number(ins.meta?.last_row_id || 0))
         .first();
       return jsonResponse({ notification: created }, 201);
+    }
+
+    // ==================== SMART TELEGRAM ALERTS (ADMIN MANAGEMENT) ====================
+    if (url.pathname === '/api/admin/smart-alerts' && request.method === 'GET') {
+      const [cfg, summary, logs] = await Promise.all([
+        getWorkerSmartAlertsConfig(env),
+        getWorkerSmartAlertsSummaryStats(env),
+        listWorkerSmartAlertLogs(env, 80),
+      ]);
+      return jsonResponse({
+        config: toWorkerPublicAdminSmartAlertsDto(cfg),
+        summary,
+        logs,
+      });
+    }
+
+    if (url.pathname === '/api/admin/smart-alerts' && (request.method === 'PUT' || request.method === 'PATCH')) {
+      try {
+        const body = (await request.json().catch(() => ({}))) as Record<string, unknown>;
+        const saved = await saveWorkerSmartAlertsConfig(env, body);
+        const summary = await getWorkerSmartAlertsSummaryStats(env);
+        return jsonResponse({
+          ok: true,
+          config: saved.dto,
+          bot_verified: saved.bot_verified,
+          bot_verify_error: saved.bot_verify_error || undefined,
+          summary,
+        });
+      } catch (err) {
+        return jsonResponse({ error: (err as Error)?.message || 'تعذر حفظ إعدادات التنبيهات الذكية' }, 400);
+      }
+    }
+
+    if (url.pathname === '/api/admin/smart-alerts/test' && request.method === 'POST') {
+      const body = (await request.json().catch(() => ({}))) as Record<string, unknown>;
+      const overrideChat = typeof body.admin_chat_id === 'string' ? body.admin_chat_id.trim() : undefined;
+      const result = await sendWorkerSmartAlertTest(env, overrideChat);
+      if (!result.ok) {
+        const logs = await listWorkerSmartAlertLogs(env, 40);
+        return jsonResponse({ error: result.error || 'فشل إرسال رسالة الاختبار', logs }, 400);
+      }
+      const [summary, logs] = await Promise.all([
+        getWorkerSmartAlertsSummaryStats(env),
+        listWorkerSmartAlertLogs(env, 80),
+      ]);
+      return jsonResponse({
+        ok: true,
+        delivered_to: result.delivered_to,
+        summary,
+        logs,
+      });
+    }
+
+    if (url.pathname === '/api/admin/smart-alerts/scan' && request.method === 'POST') {
+      try {
+        const scan = await runWorkerSmartAlertsPeriodicCheck(env, { force: true });
+        const [summary, logs] = await Promise.all([
+          getWorkerSmartAlertsSummaryStats(env),
+          listWorkerSmartAlertLogs(env, 80),
+        ]);
+        return jsonResponse({
+          ok: true,
+          scan,
+          summary,
+          logs,
+        });
+      } catch (err) {
+        return jsonResponse({ error: (err as Error)?.message || 'تعذر تنفيذ الفحص الفوري' }, 500);
+      }
+    }
+
+    if (url.pathname === '/api/admin/smart-alerts/logs' && request.method === 'DELETE') {
+      await env.DB.prepare('DELETE FROM smart_alert_logs').run();
+      const summary = await getWorkerSmartAlertsSummaryStats(env);
+      return jsonResponse({ ok: true, summary, logs: [] });
+    }
+
+    // ==================== AUTO-DEPOSIT SANDBOX & TEST SUITE (ADMIN) ====================
+    if (url.pathname === '/api/admin/auto-deposit-sandbox' && request.method === 'GET') {
+      const bundle = await buildWorkerAdminSandboxBundle(env);
+      return jsonResponse(bundle);
+    }
+
+    if (url.pathname === '/api/admin/auto-deposit-sandbox/config' && request.method === 'PATCH') {
+      try {
+        const body = (await request.json().catch(() => ({}))) as Record<string, unknown>;
+        const enabled = Boolean(body.enabled);
+        const config = await saveWorkerAutoDepositSandboxConfig(env, enabled);
+        const stats = await getWorkerAutoDepositSandboxStats(env);
+        return jsonResponse({ ok: true, config, stats });
+      } catch (err) {
+        return jsonResponse({ error: (err as Error)?.message || 'تعذر تحديث وضع المحاكاة' }, 403);
+      }
+    }
+
+    async function executeWorkerSandboxSamTest(body: Record<string, unknown>) {
+      const requestedMethodId = body.method_id !== undefined ? Number(body.method_id) : 0;
+      const requestedPreset = typeof body.provider_preset === 'string' ? body.provider_preset.trim().toLowerCase() : '';
+      let row: Record<string, unknown> | null =
+        requestedMethodId > 0
+          ? await env.DB.prepare('SELECT * FROM payment_methods WHERE id = ?').bind(requestedMethodId).first<Record<string, unknown>>()
+          : null;
+      if (!row && requestedPreset) {
+        const allAuto = await env.DB.prepare(
+          "SELECT * FROM payment_methods WHERE deposit_type = 'automatic' ORDER BY is_active DESC, sort_order ASC, id ASC"
+        ).all<Record<string, unknown>>();
+        row =
+          allAuto.results.find(
+            (m) => resolveWorkerSamProvider(m.sam_provider, m) === resolveWorkerSamProvider(requestedPreset, m)
+          ) || null;
+      }
+
+      const resolved = await resolveWorkerSamCredentials(env, row);
+      const token = String(body.sam_api_token || '').trim() || resolved.token;
+      const identifier = String(body.sam_wallet_id || '').trim() || resolved.walletId;
+      const provider = body.sam_provider
+        ? resolveWorkerSamProvider(body.sam_provider, { ...(row || {}), sam_wallet_id: identifier })
+        : requestedPreset && !row
+          ? resolveWorkerSamProvider(requestedPreset, { sam_wallet_id: identifier })
+          : resolveWorkerSamProvider(row?.sam_provider, { ...(row || {}), sam_wallet_id: identifier });
+      const preferredCurrency = String(
+        body.currency_code ?? row?.currency_code ?? (provider === 'syriatel' ? 'SYP' : 'USD')
+      )
+        .trim()
+        .toUpperCase();
+
+      if (!token) {
+        return {
+          status: 401,
+          payload: {
+            ok: false,
+            mode: 'live_sam',
+            provider,
+            identifier,
+            method_id: Number(row?.id || 0) || null,
+            method_name: String(row?.name_ar || row?.name_en || provider),
+            error: '401 MISSING_API_KEY: المفتاح مفقود أو غير صالح — أدخل Sam API Token أو احفظه في إعدادات وسيلة الإيداع',
+            sam_status: 401,
+            sam_code: 'MISSING_API_KEY',
+            sam_message: 'المفتاح مفقود أو غير صالح',
+            diagnostic_error: {
+              status: 401,
+              code: 'MISSING_API_KEY',
+              message: 'المفتاح مفقود أو غير صالح — أدخل Sam API Token أو احفظه في إعدادات وسيلة الإيداع',
+              upstream_message: '',
+              endpoint: `/v1/wallets/${provider}/${encodeURIComponent(identifier || '')}/balance`,
+            },
+          },
+        };
+      }
+      if (!identifier) {
+        return {
+          status: 400,
+          payload: {
+            ok: false,
+            mode: 'live_sam',
+            provider,
+            identifier: '',
+            method_id: Number(row?.id || 0) || null,
+            method_name: String(row?.name_ar || row?.name_en || provider),
+            error: '400 INVALID_IDENTIFIER: يرجى اختيار المحفظة أو إدخال معرف المحفظة للاختبار',
+            sam_status: 400,
+            sam_code: 'INVALID_IDENTIFIER',
+            sam_message: 'يرجى اختيار المحفظة أو إدخال معرف المحفظة للاختبار',
+            diagnostic_error: {
+              status: 400,
+              code: 'INVALID_IDENTIFIER',
+              message: 'يرجى اختيار المحفظة أو إدخال معرف المحفظة للاختبار',
+              upstream_message: '',
+              endpoint: `/v1/wallets/${provider}//balance`,
+            },
+          },
+        };
+      }
+
+      const report = await testWorkerSamWalletConnection({
+        token,
+        provider,
+        identifier,
+        preferredCurrency,
+        transactionRef: body.transactionRef !== undefined ? String(body.transactionRef) : undefined,
+        expectedAmount: body.amount as number | string | undefined,
+        feePercent: (body.fee_percent as number | string | undefined) ?? (row?.fee_percent as number | string | undefined) ?? 0,
+      });
+      return {
+        status: 200,
+        payload: {
+          mode: 'live_sam',
+          method_id: Number(row?.id || 0) || null,
+          method_name: String(row?.name_ar || row?.name_en || provider),
+          ...report,
+        },
+      };
+    }
+
+    if (url.pathname === '/api/admin/auto-deposit-sandbox/sam-test' && request.method === 'POST') {
+      try {
+        const sessionUser = await resolveSessionUser(request, env);
+        if (!sessionUser) return jsonResponse({ error: 'Authentication required' }, 401);
+        const body = (await request.json().catch(() => ({}))) as Record<string, unknown>;
+        const out = await executeWorkerSandboxSamTest(body);
+        return jsonResponse(out.payload, out.status);
+      } catch (err) {
+        return jsonResponse(
+          { ok: false, error: (err as Error)?.message || 'تعذر تنفيذ اختبار Sam API للمحفظة المختارة' },
+          400
+        );
+      }
+    }
+
+    if (url.pathname === '/api/admin/auto-deposit-sandbox/run-suite' && request.method === 'POST') {
+      try {
+        const sessionUser = await resolveSessionUser(request, env);
+        if (!sessionUser) return jsonResponse({ error: 'Authentication required' }, 401);
+        const body = (await request.json().catch(() => ({}))) as Record<string, unknown>;
+        const targetUserId = Number(body.target_user_id || sessionUser.id);
+        const methodId = body.method_id !== undefined ? Number(body.method_id) : undefined;
+        const providerPreset = typeof body.provider_preset === 'string' ? body.provider_preset : undefined;
+
+        const report = await runWorkerAutoDepositTestSuite(env, {
+          triggeredByUserId: sessionUser.id,
+          targetUserId,
+          methodId,
+          providerPreset,
+        });
+
+        let samLiveCheck: Record<string, unknown> | null = null;
+        const shouldRunLiveSam =
+          body.include_live_sam === true ||
+          Boolean(String(body.sam_api_token || '').trim()) ||
+          Boolean(String(body.sam_wallet_id || '').trim());
+        if (shouldRunLiveSam) {
+          const liveOut = await executeWorkerSandboxSamTest(body);
+          samLiveCheck = liveOut.payload as Record<string, unknown>;
+        }
+
+        const bundle = await buildWorkerAdminSandboxBundle(env);
+        return jsonResponse({
+          ok: true,
+          run_id: report.run_id,
+          report,
+          ...(samLiveCheck ? { sam_live_check: samLiveCheck } : {}),
+          ...bundle,
+        });
+      } catch (err) {
+        return jsonResponse(
+          { error: (err as Error)?.message || 'تعذر تشغيل حزمة اختبارات الإيداع التلقائي' },
+          400
+        );
+      }
+    }
+
+    if (url.pathname === '/api/admin/auto-deposit-sandbox/simulate' && request.method === 'POST') {
+      try {
+        const sessionUser = await resolveSessionUser(request, env);
+        if (!sessionUser) return jsonResponse({ error: 'Authentication required' }, 401);
+        const sandboxCfg = await getWorkerAutoDepositSandboxConfig(env);
+        if (!sandboxCfg.enabled) {
+          return jsonResponse(
+            {
+              error:
+                'يرجى تفعيل وضع المحاكاة والاختبار الآمن (DRY-RUN / Sandbox) أولاً قبل تنفيذ المحاكاة الفردية',
+            },
+            400
+          );
+        }
+
+        const body = (await request.json().catch(() => ({}))) as Record<string, unknown>;
+        const targetUserId = Number(body.target_user_id || sessionUser.id);
+        const methodId = body.method_id !== undefined ? Number(body.method_id) : undefined;
+        const providerPreset = typeof body.provider_preset === 'string' ? body.provider_preset : undefined;
+        const referenceCode = String(body.reference_code || '').trim();
+        const localAmount = body.local_amount !== undefined ? parseWorkerDecimal(body.local_amount) : undefined;
+        const usdAmount = body.amount_usd !== undefined ? parseWorkerDecimal(body.amount_usd) : undefined;
+        const sender = typeof body.sender === 'string' ? body.sender.trim() : undefined;
+        const customFields =
+          body.custom_fields && typeof body.custom_fields === 'object'
+            ? (body.custom_fields as Record<string, unknown>)
+            : undefined;
+        const rawOutcome = String(body.outcome_mode || 'match').trim().toLowerCase();
+        const outcomeMode = (
+          ['match', 'missing_ref', 'amount_mismatch', 'currency_mismatch', 'outgoing_dir', 'duplicate_only'].includes(
+            rawOutcome
+          )
+            ? rawOutcome
+            : 'match'
+        ) as 'match' | 'missing_ref' | 'amount_mismatch' | 'currency_mismatch' | 'outgoing_dir' | 'duplicate_only';
+
+        const result = await simulateWorkerSingleAutoDeposit(env, {
+          userId: targetUserId,
+          methodId,
+          providerPreset,
+          referenceCode,
+          localAmount,
+          usdAmount,
+          sender,
+          customFields,
+          outcomeMode,
+        });
+        const bundle = await buildWorkerAdminSandboxBundle(env);
+        return jsonResponse(
+          {
+            ...result,
+            ...bundle,
+          },
+          result.ok ? 201 : result.status
+        );
+      } catch (err) {
+        return jsonResponse({ error: (err as Error)?.message || 'تعذر تنفيذ محاكاة الإيداع' }, 400);
+      }
+    }
+
+    if (url.pathname === '/api/admin/auto-deposit-sandbox/cleanup' && request.method === 'DELETE') {
+      const body = (await request.json().catch(() => ({}))) as Record<string, unknown>;
+      const clearRuns =
+        String(url.searchParams.get('clear_reports') || body.clear_reports || '') === '1' ||
+        body.clear_reports === true;
+      const cleanup = await cleanupWorkerAutoDepositSandboxData(env, { clearRuns });
+      const bundle = await buildWorkerAdminSandboxBundle(env);
+      return jsonResponse({
+        ok: true,
+        cleanup,
+        ...bundle,
+      });
     }
 
     if (url.pathname === '/api/admin/api-clients' && request.method === 'GET') {
@@ -12520,6 +15589,8 @@ export default {
 
         if (!autoCompleted && product.provider_id) {
           await dispatchWorkerOrderToExternalProvider(env, orderId);
+        } else if (autoCompleted) {
+          void notifyWorkerCustomerOrderTelegram(env, orderId).catch(() => null);
         }
 
         const latest = await env.DB.prepare('SELECT * FROM orders WHERE id = ?').bind(orderId).first<{
@@ -12668,6 +15739,7 @@ export default {
       (async () => {
         await ensureWorkerD1Ready(env);
         await syncWorkerOpenProviderOrders(env, { limit: 25 }).catch(() => null);
+        await runWorkerSmartAlertsPeriodicCheck(env).catch(() => null);
       })()
     );
   },

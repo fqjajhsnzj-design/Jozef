@@ -18,6 +18,7 @@ CREATE TABLE IF NOT EXISTS users (
   pin_enabled INTEGER NOT NULL DEFAULT 0,
   pin_hash TEXT NOT NULL DEFAULT '',
   balance_usd REAL NOT NULL DEFAULT 0.0,
+  sandbox_balance_usd REAL NOT NULL DEFAULT 0.0,
   debit_balance_usd REAL NOT NULL DEFAULT 0.0,
   debit_enabled INTEGER NOT NULL DEFAULT 0,
   debit_limit_usd REAL NOT NULL DEFAULT 0.0,
@@ -26,6 +27,10 @@ CREATE TABLE IF NOT EXISTS users (
   referral_code TEXT NOT NULL DEFAULT '',
   referred_by_id INTEGER,
   preferred_currency TEXT NOT NULL DEFAULT 'USD',
+  telegram_chat_id TEXT NOT NULL DEFAULT '',
+  telegram_username TEXT NOT NULL DEFAULT '',
+  telegram_link_token TEXT NOT NULL DEFAULT '',
+  telegram_notify_enabled INTEGER NOT NULL DEFAULT 1,
   api_enabled INTEGER NOT NULL DEFAULT 0,
   api_token TEXT,
   is_active INTEGER NOT NULL DEFAULT 1,
@@ -180,6 +185,7 @@ CREATE TABLE IF NOT EXISTS wallet_transactions (
   sam_pay_url TEXT NOT NULL DEFAULT '',
   sam_tx_id TEXT NOT NULL DEFAULT '',
   sam_status TEXT NOT NULL DEFAULT '',
+  is_test INTEGER NOT NULL DEFAULT 0,
   created_at TEXT NOT NULL DEFAULT (datetime('now')),
   FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
 );
@@ -291,6 +297,7 @@ CREATE TABLE IF NOT EXISTS deposits (
   fee_amount_usd REAL NOT NULL DEFAULT 0.0,
   gross_amount_usd REAL NOT NULL DEFAULT 0.0,
   status TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ('pending', 'approved', 'rejected')),
+  is_test INTEGER NOT NULL DEFAULT 0,
   reviewed_by INTEGER,
   reviewed_at TEXT,
   wallet_tx_id INTEGER,
@@ -372,6 +379,7 @@ CREATE TABLE IF NOT EXISTS notifications (
   title TEXT NOT NULL,
   message TEXT NOT NULL,
   is_read INTEGER NOT NULL DEFAULT 0,
+  is_test INTEGER NOT NULL DEFAULT 0,
   created_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
 
@@ -431,6 +439,7 @@ CREATE TABLE IF NOT EXISTS verified_deposit_transactions (
   fee_amount_usd REAL NOT NULL DEFAULT 0.0,
   net_amount_usd REAL NOT NULL DEFAULT 0.0,
   status TEXT NOT NULL DEFAULT 'verified',
+  is_test INTEGER NOT NULL DEFAULT 0,
   created_at TEXT NOT NULL DEFAULT (datetime('now')),
   UNIQUE(transaction_ref, deposit_method_id)
 );
@@ -472,5 +481,44 @@ CREATE TABLE IF NOT EXISTS provider_pull_checkpoints (
   retry_after_sec INTEGER NOT NULL DEFAULT 0,
   updated_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
+
+CREATE INDEX IF NOT EXISTS idx_wallet_tx_is_test ON wallet_transactions(is_test, id DESC);
+CREATE INDEX IF NOT EXISTS idx_verified_tx_is_test ON verified_deposit_transactions(is_test);
+
+CREATE TABLE IF NOT EXISTS auto_deposit_test_runs (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  triggered_by_user_id INTEGER,
+  method_id INTEGER,
+  method_name TEXT NOT NULL DEFAULT '',
+  provider TEXT NOT NULL DEFAULT 'shamcash',
+  mode TEXT NOT NULL DEFAULT 'suite',
+  overall_status TEXT NOT NULL DEFAULT 'passed',
+  passed_count INTEGER NOT NULL DEFAULT 0,
+  failed_count INTEGER NOT NULL DEFAULT 0,
+  duration_ms INTEGER NOT NULL DEFAULT 0,
+  report_json TEXT NOT NULL DEFAULT '{}',
+  created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+CREATE INDEX IF NOT EXISTS idx_auto_deposit_test_runs_created ON auto_deposit_test_runs(created_at DESC);
+
+CREATE TABLE IF NOT EXISTS smart_alert_logs (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  alert_type TEXT NOT NULL,
+  severity TEXT NOT NULL DEFAULT 'info',
+  target_channel TEXT NOT NULL DEFAULT 'telegram_admin',
+  provider_id INTEGER,
+  order_id INTEGER,
+  user_id INTEGER,
+  title TEXT NOT NULL,
+  message TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'sent',
+  error_text TEXT NOT NULL DEFAULT '',
+  dedupe_key TEXT NOT NULL DEFAULT '',
+  created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+CREATE INDEX IF NOT EXISTS idx_smart_alerts_dedupe_time ON smart_alert_logs(dedupe_key, created_at);
+CREATE INDEX IF NOT EXISTS idx_smart_alerts_created ON smart_alert_logs(created_at DESC);
 
 

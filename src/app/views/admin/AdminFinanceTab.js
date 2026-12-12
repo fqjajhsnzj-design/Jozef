@@ -41,9 +41,23 @@ function isLikelyImageUrl(val) {
 
 async function runQuickAutoDepositTest(isAr, preset = 'syriatel') {
   try {
+    const autoMethods = (state.adminPaymentMethods || []).filter(
+      (m) => String(m.deposit_type || '').toLowerCase() === 'automatic'
+    );
+    const preferredAuto =
+      autoMethods.find(
+        (m) => Number(m.is_active ?? 1) === 1 && String(m.sam_provider || '').toLowerCase() === preset
+      ) ||
+      autoMethods.find((m) => Number(m.is_active ?? 1) === 1) ||
+      autoMethods[0];
+    const hasLiveSam = Boolean(preferredAuto?.has_sam_token || preferredAuto?.sam_wallet_id);
     const res = await apiFetch('/api/admin/auto-deposit-sandbox/run-suite', {
       method: 'POST',
-      body: { provider_preset: preset },
+      body: {
+        provider_preset: preset,
+        ...(preferredAuto ? { method_id: Number(preferredAuto.id) } : {}),
+        ...(hasLiveSam ? { include_live_sam: true } : {}),
+      },
     });
     const fresh = await apiFetch('/api/admin/auto-deposit-sandbox', { silent: true }).catch(() => null);
     setState({
@@ -54,13 +68,14 @@ async function runQuickAutoDepositTest(isAr, preset = 'syriatel') {
         config: res?.config || fresh?.config || state.adminAutoDepositSandbox?.config,
         stats: res?.stats || fresh?.stats || state.adminAutoDepositSandbox?.stats,
         lastReport: res?.report || null,
+        samLiveReport: res?.sam_live_check || null,
         selectedRunId: res?.run_id || null,
       },
     });
     showToast(
       isAr
-        ? 'تم تشغيل اختبار الإيداع التلقائي وعرض تفاصيل العمولة والمبلغ والرصيد التجريبي'
-        : 'Auto-Deposit test completed with commission, amount & sandbox details',
+        ? 'تم تشغيل اختبار الإيداع التلقائي وعرض تفاصيل Sam API والعمولة والرصيد التجريبي'
+        : 'Auto-Deposit test completed with Sam API, commission & sandbox details',
       res?.report?.passed ? 'success' : 'error'
     );
   } catch (err) {

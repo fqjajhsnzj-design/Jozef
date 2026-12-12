@@ -1,7 +1,42 @@
-import { el, renderSafeRichText } from '../dom.js';
-import { formatMoney, formatUsdPrecise, getOrderDurationInfo, t } from '../i18n.js';
+import { el, isSafeImagePreviewUrl, renderSafeRichText } from '../dom.js';
+import { formatMoney, formatUsdPrecise, t } from '../i18n.js';
 import { svgIcon } from '../icons.js';
+import { resolveFastMediaUrl } from '../media.js';
+import { showOrderCooldownToast, showOrderDispatchedToast } from './TransientOrderToast.js';
 import { apiFetch, loadAdminData, navigate, normalizeSupportCopy, setState, showToast, state } from '../state.js';
+
+function resolveModalProductImage(product) {
+  if (!product) return '';
+  if (product.image_url && isSafeImagePreviewUrl(product.image_url)) return product.image_url;
+  if (product.category_image_url && isSafeImagePreviewUrl(product.category_image_url)) {
+    return product.category_image_url;
+  }
+  const visited = new Set();
+  let curId = Number(product.category_id || 0);
+  while (curId && !visited.has(curId)) {
+    visited.add(curId);
+    const cat = (state.categories || []).find((c) => Number(c.id) === curId);
+    if (!cat) break;
+    if (cat.image_url && isSafeImagePreviewUrl(cat.image_url)) return cat.image_url;
+    curId = Number(cat.parent_id || 0);
+  }
+  return '';
+}
+
+function normalizeModalTargetInputsKey(inputs) {
+  if (!inputs || typeof inputs !== 'object' || Array.isArray(inputs)) return '';
+  const pairs = [];
+  const keys = Object.keys(inputs).sort((a, b) => a.localeCompare(b));
+  for (const key of keys) {
+    const k = String(key || '').trim().toLowerCase();
+    const v = String(inputs[key] ?? '')
+      .trim()
+      .replace(/\s+/g, ' ')
+      .toLowerCase();
+    if (k && v) pairs.push(`${k}=${v}`);
+  }
+  return pairs.join('&');
+}
 
 function buildModalCategoryTreeOptions(allCats, isAr) {
   const byParent = new Map();
@@ -2529,6 +2564,465 @@ export function renderModal() {
         onClick: closeModal,
       })
     );
+  } else if (modal.type === 'product-order') {
+    const product = modal.data || state.selectedProduct;
+    if (!product) {
+      closeModal();
+      return null;
+    }
+
+    const { currency, settings, user } = state;
+    const rates = settings?.exchange_rates || { USD: 1 };
+    const name = isAr ? product.name_ar : product.name_en || product.name_ar;
+    const coverRaw = resolveModalProductImage(product);
+    const coverResolved = coverRaw ? resolveFastMediaUrl(coverRaw, settings) : '';
+    const available =
+      product.is_in_stock !== undefined
+        ? Boolean(product.is_in_stock)
+        : Number(product.is_available ?? 1) === 1 &&
+          (product.product_type !== 'stock' ||
+            product.stock_remaining === undefined ||
+            Number(product.stock_remaining) > 0);
+
+    let requiredFields = [];
+    try {
+      requiredFields = JSON.parse(product.required_fields_json || '[]');
+    } catch {
+      requiredFields = [];
+    }
+
+    const unitPriceUsd = Number(product.effective_price_usd ?? product.price_usd ?? 0);
+    const SAFE_MAX_INT_QTY = 1000000000000;
+    const clampQtyBound = (raw, fallback, minFloor = 1, allowDecimal = false) => {
+      const n = Number(raw);
+      if (!Number.isFinite(n) || n <= 0) {
+        const fb = Number(fallback);
+        return Math.min(SAFE_MAX_INT_QTY, Math.max(minFloor, allowDecimal ? fb : Math.floor(fb)));
+      }
+      return Math.min(SAFE_MAX_INT_QTY, Math.max(minFloor, allowDecimal ? n : Math.floor(n)));
+    };
+    let qtyMode = 'range';
+    let discreteQtyValues = [];
+    let hasDecimalRange = false;
+    let rangeMin = clampQtyBound(product.min_qty, 1, 1);
+    let rangeMax = clampQtyBound(product.max_qty, Math.max(rangeMin, 100), rangeMin);
+    const rawQvStr = String(product.qty_values_json ?? '').trim();
+    if (rawQvStr === 'null') {
+      qtyMode = 'fixed';
+      rangeMin = 1;
+      rangeMax = 1;
+    } else if (rawQvStr) {
+      try {
+        const parsedQv = JSON.parse(rawQvStr);
+        if (parsedQv === null) {
+          qtyMode = 'fixed';
+          rangeMin = 1;
+          rangeMax = 1;
+        } else if (Array.isArray(parsedQv)) {
+          const nums = parsedQv
+            .map((v) => Number(v))
+            .filter((n) => Number.isFinite(n) && n > 0 && n <= SAFE_MAX_INT_QTY);
+          if (nums.length > 0) {
+            qtyMode = 'discrete';
+            discreteQtyValues = Array.from(new Set(nums));
+            rangeMin = discreteQtyValues[0];
+            rangeMax = discreteQtyValues[discreteQtyValues.length - 1];
+          }
+        } else if (parsedQv && typeof parsedQv === 'object') {
+          const rawMin = Number(parsedQv.min ?? parsedQv.min_qty ?? rangeMin);
+          const rawMax = Number(parsedQv.max ?? parsedQv.max_qty ?? rangeMax);
+          hasDecimalRange =
+            (Number.isFinite(rawMin) && !Number.isInteger(rawMin)) ||
+            (Number.isFinite(rawMax) && !Number.isInteger(rawMax));
+          const pMin = clampQtyBound(rawMin, rangeMin, hasDecimalRange ? 0.01 : 1, hasDecimalRange);
+          const pMax = clampQtyBound(rawMax, Math.max(pMin, rangeMax), pMin, hasDecimalRange);
+          rangeMin = pMin;
+          rangeMax = pMax;
+        }
+      } catch {
+        // fallback to numeric range
+      }
+    }
+
+    let quantity = qtyMode === 'fixed' ? 1 : qtyMode === 'discrete' ? discreteQtyValues[0] : rangeMin;
+    const fieldInputs = {};
+    const userBalanceUsd = Number(user?.balance_usd ?? 0);
+
+    const totalValueEl = el('span', {
+      className: 'text-base sm:text-lg font-extrabold font-mono-num text-[#0284C7] dark:text-[#38BDF8]',
+      text: formatMoney(unitPriceUsd * quantity, currency, rates),
+    });
+
+    const balanceValueEl = el('span', {
+      className: `text-sm sm:text-base font-extrabold font-mono-num ${
+        user ? 'text-emerald-600 dark:text-emerald-400' : 'text-slate-500 dark:text-slate-400'
+      }`,
+      text: user
+        ? formatMoney(userBalanceUsd, currency, rates)
+        : isAr
+          ? 'يرجى تسجيل الدخول'
+          : 'Sign in required',
+    });
+
+    const insufficientAlertEl = el(
+      'div',
+      {
+        className:
+          'hidden rounded-xl border border-rose-300 dark:border-rose-800 bg-rose-50 dark:bg-rose-950/35 px-4 py-2.5 flex items-center justify-center gap-2 text-xs font-bold text-rose-600 dark:text-rose-300',
+      },
+      svgIcon('alert', 'w-4 h-4 shrink-0'),
+      el('span', { text: isAr ? 'رصيد غير كافٍ' : 'Insufficient balance' })
+    );
+
+    const qtyInput = el('input', {
+      type: 'number',
+      min: rangeMin,
+      max: rangeMax,
+      step: hasDecimalRange ? 'any' : '1',
+      value: quantity,
+      disabled: !available || qtyMode !== 'range',
+      className:
+        'flex-1 min-w-0 h-11 text-center rounded-xl border border-sky-200 dark:border-slate-700 bg-sky-50/40 dark:bg-[#0B0F17] text-sm font-extrabold font-mono-num text-slate-900 dark:text-white focus:outline-none focus:border-[#0284C7] focus:ring-2 focus:ring-[#0EA5E9]/30 disabled:opacity-60',
+      onInput: (e) => {
+        const parsedVal = Number(e.target.value);
+        const val = hasDecimalRange
+          ? Number.isFinite(parsedVal) && parsedVal > 0
+            ? parsedVal
+            : rangeMin
+          : Math.floor(parsedVal || rangeMin);
+        quantity = Math.max(rangeMin, Math.min(rangeMax, val));
+        updatePurchaseTotals();
+      },
+    });
+
+    function updatePurchaseTotals() {
+      const totalUsd = unitPriceUsd * quantity;
+      const isInsufficient = Boolean(user) && totalUsd - userBalanceUsd > 1e-6;
+      totalValueEl.textContent = formatMoney(totalUsd, currency, rates);
+      totalValueEl.className = `text-base sm:text-lg font-extrabold font-mono-num ${
+        isInsufficient
+          ? 'text-rose-600 dark:text-rose-400'
+          : 'text-[#0284C7] dark:text-[#38BDF8]'
+      }`;
+      insufficientAlertEl.classList.toggle('hidden', !isInsufficient);
+    }
+    updatePurchaseTotals();
+
+    const discreteWrap = el('div', { className: 'flex flex-wrap gap-2' });
+    const renderDiscreteChips = () => {
+      discreteWrap.replaceChildren(
+        ...discreteQtyValues.map((val) => {
+          const isSelected = Number(quantity) === Number(val);
+          return el('button', {
+            type: 'button',
+            disabled: !available,
+            className: `px-3.5 py-2 rounded-xl text-xs font-bold font-mono-num transition-all cursor-pointer whitespace-nowrap disabled:opacity-50 ${
+              isSelected
+                ? 'bg-gradient-to-r from-[#0284C7] to-[#0EA5E9] text-white shadow-sm ring-2 ring-sky-300/60'
+                : 'border border-sky-200 dark:border-slate-700 bg-sky-50/60 dark:bg-[#0B0F17] text-slate-800 dark:text-slate-100 hover:border-[#0EA5E9]'
+            }`,
+            text: String(val),
+            onClick: () => {
+              quantity = val;
+              updatePurchaseTotals();
+              renderDiscreteChips();
+            },
+          });
+        })
+      );
+    };
+    if (qtyMode === 'discrete') renderDiscreteChips();
+
+    const errorBanner = el('div', {
+      className:
+        'hidden rounded-xl border border-rose-200 dark:border-rose-900/60 bg-rose-50 dark:bg-rose-950/40 px-3.5 py-2.5 text-xs font-medium text-rose-700 dark:text-rose-300',
+    });
+
+    const thumbEl =
+      coverResolved && isSafeImagePreviewUrl(coverResolved)
+        ? el('img', {
+            src: coverResolved,
+            alt: name,
+            className: 'w-full h-full object-cover',
+          })
+        : el(
+            'div',
+            {
+              className:
+                'w-full h-full flex items-center justify-center bg-gradient-to-br from-[#0EA5E9] to-[#0284C7] text-white',
+            },
+            svgIcon('package', 'w-7 h-7')
+          );
+
+    let isSubmittingModalOrder = false;
+    const cooldownMap = state.orderCooldownMap || new Map();
+
+    const submitBtn = el('button', {
+      type: 'submit',
+      disabled: !available,
+      className:
+        'w-full py-3 px-4 rounded-xl bg-gradient-to-r from-[#0284C7] to-[#0EA5E9] hover:opacity-95 disabled:from-slate-400 disabled:to-slate-500 disabled:cursor-not-allowed text-white text-sm font-bold shadow-md shadow-sky-500/25 cursor-pointer transition-all',
+      text: !available
+        ? t(lang, 'unavailableNow')
+        : user
+          ? t(lang, 'confirmPurchase')
+          : t(lang, 'loginToPurchase'),
+    });
+
+    bodyContent = el(
+      'form',
+      {
+        className: 'space-y-4',
+        onSubmit: async (e) => {
+          e.preventDefault();
+          if (isSubmittingModalOrder) return;
+          errorBanner.classList.add('hidden');
+
+          if (!available) {
+            showToast(t(lang, 'unavailableNotice'), 'error');
+            return;
+          }
+
+          if (!user) {
+            closeModal();
+            navigate('register');
+            return;
+          }
+
+          const customerInputs = {};
+          for (const f of requiredFields) {
+            customerInputs[f.key] = fieldInputs[f.key]?.value?.trim() || '';
+          }
+
+          const targetKey = normalizeModalTargetInputsKey(customerInputs);
+          const cooldownKey = targetKey ? `${user.id}:${product.id}:${targetKey}` : '';
+          if (cooldownKey) {
+            const existingExpiry = Number(cooldownMap.get(cooldownKey) || 0);
+            if (existingExpiry > Date.now()) {
+              showOrderCooldownToast({
+                lang,
+                expiresAtMs: existingExpiry,
+                durationMs: 2000,
+              });
+              return;
+            }
+          }
+
+          isSubmittingModalOrder = true;
+          submitBtn.disabled = true;
+          showOrderDispatchedToast({ lang });
+
+          try {
+            const res = await apiFetch('/api/orders', {
+              method: 'POST',
+              body: {
+                product_id: product.id,
+                quantity,
+                customer_inputs: customerInputs,
+              },
+            });
+            if (cooldownKey && res?.order?.status !== 'rejected') {
+              cooldownMap.set(cooldownKey, Date.now() + 40000);
+            }
+            setState({
+              user: res.user,
+              modal: { type: 'order-receipt', data: res.order },
+            });
+            showToast(t(lang, 'orderConfirmedTitle'), 'success');
+          } catch (err) {
+            if ((err.code === 'ORDER_COOLDOWN_ACTIVE' || err.status === 429) && cooldownKey) {
+              const ms = Math.max(
+                1000,
+                Number(err.data?.cooldown_expires_in_ms || Number(err.data?.retry_after_seconds || 40) * 1000)
+              );
+              const expAt = Date.now() + ms;
+              cooldownMap.set(cooldownKey, expAt);
+              showOrderCooldownToast({
+                lang,
+                expiresAtMs: expAt,
+                remainingSeconds: err.data?.retry_after_seconds || 40,
+                durationMs: 2000,
+              });
+              return;
+            }
+            errorBanner.textContent = err.message;
+            errorBanner.classList.remove('hidden');
+            setState({ modal: { type: 'order-failed', data: { message: err.message } } });
+          } finally {
+            isSubmittingModalOrder = false;
+            submitBtn.disabled = !available;
+          }
+        },
+      },
+
+      // Selected Product Header Row
+      el(
+        'div',
+        { className: 'flex items-center gap-3.5 pb-1' },
+        el(
+          'div',
+          {
+            className:
+              'w-14 h-14 sm:w-16 sm:h-16 rounded-2xl overflow-hidden border-2 border-sky-200 dark:border-sky-700/60 bg-sky-50 dark:bg-[#0B0F17] shrink-0 shadow-xs',
+          },
+          thumbEl
+        ),
+        el(
+          'div',
+          { className: 'min-w-0 flex-1 space-y-0.5 text-start' },
+          el('p', {
+            className: 'text-[11px] font-semibold text-[#0284C7] dark:text-[#38BDF8]',
+            text: isAr ? 'المنتج المختار' : 'Selected Product',
+          }),
+          el('h3', {
+            className: 'text-sm sm:text-base font-extrabold text-slate-900 dark:text-white leading-snug line-clamp-2',
+            text: name,
+          })
+        )
+      ),
+
+      errorBanner,
+
+      !available
+        ? el('div', {
+            className:
+              'rounded-xl border border-rose-200 dark:border-rose-900/60 bg-rose-50 dark:bg-rose-950/40 px-3.5 py-2.5 text-xs font-semibold text-rose-700 dark:text-rose-300',
+            text: t(lang, 'unavailableNotice'),
+          })
+        : null,
+
+      // Dynamic Required Inputs (ID / Account / Server...)
+      ...requiredFields.map((field) => {
+        const input = el('input', {
+          type: field.type || 'text',
+          required: Boolean(field.required),
+          disabled: !available,
+          placeholder: isAr ? field.placeholder_ar || `أدخل ${field.label_ar || ''}` : field.placeholder_en || `Enter ${field.label_en || ''}`,
+          className:
+            'w-full rounded-xl border border-sky-200 dark:border-slate-700 bg-sky-50/45 dark:bg-[#0B0F17] px-4 py-3 text-sm text-slate-900 dark:text-white placeholder:text-slate-400 dark:placeholder:text-slate-500 focus:outline-none focus:border-[#0284C7] focus:ring-2 focus:ring-[#0EA5E9]/30 disabled:opacity-50 transition-all',
+        });
+        fieldInputs[field.key] = input;
+        return el(
+          'div',
+          { className: 'space-y-1.5 text-start' },
+          el('label', {
+            className: 'block text-xs font-bold text-slate-700 dark:text-slate-200',
+            text: isAr ? field.label_ar : field.label_en || field.label_ar,
+          }),
+          input
+        );
+      }),
+
+      // Quantity Selector
+      qtyMode === 'fixed'
+        ? el(
+            'div',
+            { className: 'space-y-1.5 text-start' },
+            el('label', {
+              className: 'block text-xs font-bold text-slate-700 dark:text-slate-200',
+              text: t(lang, 'quantity'),
+            }),
+            el('div', {
+              className:
+                'w-full h-11 rounded-xl border border-sky-200 dark:border-slate-700 bg-sky-50/60 dark:bg-[#0B0F17] flex items-center justify-center text-sm font-extrabold font-mono-num text-[#0284C7] dark:text-[#38BDF8]',
+              text: isAr ? '1 (باقة ثابتة)' : '1 (Fixed Package)',
+            })
+          )
+        : qtyMode === 'discrete'
+          ? el(
+              'div',
+              { className: 'space-y-2 text-start' },
+              el('label', {
+                className: 'block text-xs font-bold text-slate-700 dark:text-slate-200',
+                text: t(lang, 'quantity'),
+              }),
+              discreteWrap
+            )
+          : el(
+              'div',
+              { className: 'space-y-1.5 text-start' },
+              el('label', {
+                className: 'block text-xs font-bold text-slate-700 dark:text-slate-200',
+                text: t(lang, 'quantity'),
+              }),
+              el(
+                'div',
+                { className: 'flex items-center gap-2.5' },
+                el('button', {
+                  type: 'button',
+                  disabled: !available,
+                  'aria-label': isAr ? 'زيادة الكمية' : 'Increase quantity',
+                  className:
+                    'w-12 h-11 rounded-xl border border-sky-200 dark:border-slate-700 bg-sky-50/70 dark:bg-[#0B0F17] hover:bg-sky-100 dark:hover:bg-slate-800 text-lg font-bold text-[#0284C7] dark:text-[#38BDF8] flex items-center justify-center cursor-pointer disabled:opacity-50 transition-colors shrink-0',
+                  text: '+',
+                  onClick: () => {
+                    const next = hasDecimalRange ? Number((quantity + 1).toFixed(4)) : quantity + 1;
+                    quantity = Math.min(rangeMax, next);
+                    qtyInput.value = quantity;
+                    updatePurchaseTotals();
+                  },
+                }),
+                qtyInput,
+                el('button', {
+                  type: 'button',
+                  disabled: !available,
+                  'aria-label': isAr ? 'إنقاص الكمية' : 'Decrease quantity',
+                  className:
+                    'w-12 h-11 rounded-xl border border-sky-200 dark:border-slate-700 bg-sky-50/70 dark:bg-[#0B0F17] hover:bg-sky-100 dark:hover:bg-slate-800 text-lg font-bold text-[#0284C7] dark:text-[#38BDF8] flex items-center justify-center cursor-pointer disabled:opacity-50 transition-colors shrink-0',
+                  text: '-',
+                  onClick: () => {
+                    const next = hasDecimalRange ? Number((quantity - 1).toFixed(4)) : quantity - 1;
+                    quantity = Math.max(rangeMin, next);
+                    qtyInput.value = quantity;
+                    updatePurchaseTotals();
+                  },
+                })
+              )
+            ),
+
+      // Summary Box (Total + User Balance) in Blue Brand
+      el(
+        'div',
+        {
+          className:
+            'rounded-2xl border border-sky-200 dark:border-sky-800/60 bg-sky-50/70 dark:bg-[#0B0F17] p-4 space-y-2.5',
+        },
+        el(
+          'div',
+          { className: 'flex items-center justify-between gap-3' },
+          el('span', {
+            className: 'text-xs sm:text-sm font-bold text-slate-700 dark:text-slate-200',
+            text: isAr ? 'الإجمالي:' : 'Total:',
+          }),
+          totalValueEl
+        ),
+        el(
+          'div',
+          { className: 'flex items-center justify-between gap-3 pt-2 border-t border-sky-100 dark:border-slate-800' },
+          el('span', {
+            className: 'text-xs sm:text-sm font-bold text-slate-700 dark:text-slate-200',
+            text: isAr ? 'رصيدك:' : 'Your Balance:',
+          }),
+          balanceValueEl
+        )
+      ),
+
+      insufficientAlertEl,
+
+      // Action Buttons (Confirm Purchase + Cancel)
+      el(
+        'div',
+        { className: 'grid grid-cols-2 gap-3 pt-1' },
+        submitBtn,
+        el('button', {
+          type: 'button',
+          className:
+            'w-full py-3 px-4 rounded-xl border border-sky-200 dark:border-slate-700 bg-sky-50/70 hover:bg-sky-100 dark:bg-[#0B0F17] dark:hover:bg-slate-800 text-slate-700 dark:text-slate-200 text-sm font-bold cursor-pointer transition-colors',
+          text: isAr ? 'إلغاء' : 'Cancel',
+          onClick: closeModal,
+        })
+      )
+    );
   }
 
   const maxWClass =
@@ -2538,6 +3032,8 @@ export function renderModal() {
         ? 'max-w-2xl'
         : 'max-w-md';
 
+  const isProductOrderModal = modal.type === 'product-order';
+
   return el(
     'div',
     {
@@ -2546,33 +3042,38 @@ export function renderModal() {
       'aria-modal': 'true',
     },
     el('div', {
-      className: 'fixed inset-0 bg-slate-950/55 backdrop-blur-[2px]',
+      className: isProductOrderModal
+        ? 'fixed inset-0 bg-slate-950/60 backdrop-blur-[3px]'
+        : 'fixed inset-0 bg-slate-950/55 backdrop-blur-[2px]',
       onClick: closeModal,
     }),
     el(
       'div',
       {
-        className:
-          `relative z-10 w-full ${maxWClass} max-h-[88vh] overflow-y-auto rounded-2xl border border-sky-200 dark:border-slate-800 bg-white dark:bg-[#111827] p-5 sm:p-6 shadow-2xl space-y-4`,
+        className: isProductOrderModal
+          ? `relative z-10 w-full ${maxWClass} max-h-[90vh] overflow-y-auto rounded-3xl border-2 border-sky-300 dark:border-sky-500/40 bg-white dark:bg-[#111827] p-5 sm:p-6 shadow-2xl shadow-sky-900/20 space-y-4`
+          : `relative z-10 w-full ${maxWClass} max-h-[88vh] overflow-y-auto rounded-2xl border border-sky-200 dark:border-slate-800 bg-white dark:bg-[#111827] p-5 sm:p-6 shadow-2xl space-y-4`,
       },
-      el(
-        'div',
-        { className: 'flex items-center justify-between gap-4' },
-        el('h2', {
-          className: 'text-base font-bold text-slate-900 dark:text-white',
-          text: title,
-        }),
-        el(
-          'button',
-          {
-            type: 'button',
-            className:
-              'p-1.5 rounded-lg text-slate-500 dark:text-slate-400 hover:bg-sky-50 dark:hover:bg-[#1E293B] cursor-pointer',
-            onClick: closeModal,
-          },
-          svgIcon('x', 'w-4 h-4')
-        )
-      ),
+      isProductOrderModal
+        ? null
+        : el(
+            'div',
+            { className: 'flex items-center justify-between gap-4' },
+            el('h2', {
+              className: 'text-base font-bold text-slate-900 dark:text-white',
+              text: title,
+            }),
+            el(
+              'button',
+              {
+                type: 'button',
+                className:
+                  'p-1.5 rounded-lg text-slate-500 dark:text-slate-400 hover:bg-sky-50 dark:hover:bg-[#1E293B] cursor-pointer',
+                onClick: closeModal,
+              },
+              svgIcon('x', 'w-4 h-4')
+            )
+          ),
       bodyContent
     )
   );

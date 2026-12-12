@@ -1265,6 +1265,122 @@ export function serializeRawProviderResponse(rawText: string, parsedPayload?: un
   return '';
 }
 
+export function redactProviderApiToken(text: string, apiToken?: string): string {
+  const cleanText = String(text || '');
+  const tok = String(apiToken || '').trim();
+  if (!cleanText || tok.length < 6) return cleanText;
+  return cleanText.split(tok).join('[REDACTED]');
+}
+
+export function parseSqliteUtcTimestampMs(ts: unknown): number {
+  if (typeof ts === 'number' && Number.isFinite(ts) && ts > 0) {
+    return ts > 1e12 ? ts : ts * 1000;
+  }
+  const raw = String(ts ?? '').trim();
+  if (!raw) return NaN;
+  if (/^\d{10,13}$/.test(raw)) {
+    const n = Number(raw);
+    return raw.length >= 13 ? n : n * 1000;
+  }
+  if (/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}/.test(raw)) {
+    const ms = Date.parse(`${raw.slice(0, 19).replace(' ', 'T')}Z`);
+    return Number.isFinite(ms) ? ms : NaN;
+  }
+  const ms = Date.parse(raw);
+  return Number.isFinite(ms) ? ms : NaN;
+}
+
+export function formatUtcSqliteTimestamp(ms: number): string {
+  const safeMs = Number.isFinite(ms) ? ms : Date.now();
+  return new Date(safeMs).toISOString().replace('T', ' ').slice(0, 19);
+}
+
+/**
+ * Resolves the authoritative UTC completion/rejection timestamp and total elapsed seconds
+ * from provider response metadata (if valid and bounded to [createdAt, now]), or exact transition time.
+ */
+export function resolveProviderFinalEventTimestamp(opts: {
+  entry: Record<string, unknown> | null;
+  fullPayload?: unknown;
+  createdAt?: unknown;
+  canonicalStatus: string;
+  nowMs?: number;
+}): { completedAtSql: string; eventMs: number; elapsedSec: number } {
+  const nowMs = typeof opts.nowMs === 'number' && Number.isFinite(opts.nowMs) ? opts.nowMs : Date.now();
+  const createdMs = parseSqliteUtcTimestampMs(opts.createdAt);
+  const statusLower = String(opts.canonicalStatus || '').toLowerCase();
+  const isRejection = ['cancelled', 'canceled', 'refunded', 'failed', 'rejected', 'reject', 'fail'].includes(
+    statusLower
+  );
+
+  const keys = isRejection
+    ? [
+        'rejected_at',
+        'cancelled_at',
+        'canceled_at',
+        'failed_at',
+        'refunded_at',
+        'completed_at',
+        'finished_at',
+        'done_at',
+        'executed_at',
+        'processed_at',
+        'updated_at',
+      ]
+    : [
+        'completed_at',
+        'finished_at',
+        'done_at',
+        'executed_at',
+        'processed_at',
+        'delivered_at',
+        'updated_at',
+      ];
+
+  const containers: Record<string, unknown>[] = [];
+  const pushContainer = (val: unknown) => {
+    if (isPlainRecord(val)) containers.push(val);
+  };
+  pushContainer(opts.entry);
+  if (opts.entry) {
+    pushContainer(opts.entry.data);
+    pushContainer(opts.entry.order);
+  }
+  pushContainer(opts.fullPayload);
+  if (isPlainRecord(opts.fullPayload)) {
+    pushContainer(opts.fullPayload.data);
+    pushContainer(opts.fullPayload.order);
+  }
+
+  let resolvedMs: number | null = null;
+  for (const container of containers) {
+    for (const key of keys) {
+      const candidate = container[key];
+      if (candidate === undefined || candidate === null || candidate === '') continue;
+      const parsedMs = parseSqliteUtcTimestampMs(candidate);
+      if (!Number.isFinite(parsedMs)) continue;
+      if (parsedMs > nowMs + 60_000) continue;
+      if (Number.isFinite(createdMs)) {
+        if (parsedMs < createdMs - 2_000) continue;
+        resolvedMs = Math.max(createdMs, Math.min(parsedMs, nowMs));
+      } else {
+        if (parsedMs < nowMs - 30 * 86400 * 1000) continue;
+        resolvedMs = Math.min(parsedMs, nowMs);
+      }
+      break;
+    }
+    if (resolvedMs !== null) break;
+  }
+
+  const eventMs = resolvedMs !== null ? resolvedMs : nowMs;
+  const elapsedSec = Number.isFinite(createdMs) ? Math.max(1, Math.round((eventMs - createdMs) / 1000)) : 2;
+  return {
+    completedAtSql: formatUtcSqliteTimestamp(eventMs),
+    eventMs,
+    elapsedSec,
+  };
+}
+
 export function verifyWebhookSecretConstantTime(provided: string, expected: string): boolean {
   const a = Buffer.from(String(provided || ''), 'utf8');
   const b = Buffer.from(String(expected || ''), 'utf8');

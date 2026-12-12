@@ -624,7 +624,7 @@ export function renderAppearanceTab() {
           el(
             'tbody',
             { className: 'divide-y divide-sky-100 dark:divide-slate-800' },
-            renderLayoutRow('categories', 'الأقسام والخدمات', 'Categories & Services', { cols_desktop: 4, cols_mobile: 2, shape: '1:1' }),
+            renderLayoutRow('categories', 'الأقسام والخدمات', 'Categories & Services', { cols_desktop: 4, cols_mobile: 3, shape: '16:10' }),
             renderLayoutRow('products', 'المنتجات', 'Products', { cols_desktop: 4, cols_mobile: 3, shape: '1:1' })
           )
         )

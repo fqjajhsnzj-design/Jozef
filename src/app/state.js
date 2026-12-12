@@ -177,9 +177,11 @@ export const state = {
     users: [],
     recent_test_deposits: [],
     lastReport: null,
+    samLiveReport: null,
     lastSimResult: null,
     selectedRunId: null,
   },
+  orderCooldownMap: new Map(),
   userTelegramInfo: null,
 
   adminTab: 'overview',

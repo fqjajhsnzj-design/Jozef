@@ -28,11 +28,13 @@ const {
   buildStatusCheckRequestSpecs,
   extractFullProviderReply,
   extractOrderEntryFromStatusResponse,
+  formatUtcSqliteTimestamp,
   isRateLimitPayloadOrStatus,
   normalizeProviderStatus,
   parseProviderProtocolConfig,
   parseRetryAfterSeconds,
   resolveClientApiBaseRoot,
+  resolveProviderFinalEventTimestamp,
   resolveClientApiEndpointRoot,
   verifyWebhookSecretConstantTime,
 } = await import('./providerAdapter.ts');
@@ -766,5 +768,132 @@ test('Ahminix & Technorex complete immediately on accept with nested replay_api 
   assert.equal(validateProductQuantity(decProd, 2.88, false).ok, true);
   assert.equal(validateProductQuantity(decProd, 1.5, false).ok, false);
 });
+
+test('records exact bounded completion/rejection timestamps and true elapsed response_time_sec', async () => {
+  initializeDatabase();
+
+  const userRes = db
+    .prepare(
+      `INSERT INTO users (username, email, password_hash, full_name, role, balance_usd)
+       VALUES ('timing_tester', 'timing@example.com', 'hash', 'Timing Tester', 'user', 100.0)`
+    )
+    .run();
+  const userId = Number(userRes.lastInsertRowid);
+
+  const catRes = db
+    .prepare(
+      `INSERT INTO categories (slug, name_ar, name_en, sort_order, is_active)
+       VALUES ('timing-cat', 'قسم التوقيت', 'Timing Cat', 1, 1)`
+    )
+    .run();
+  const catId = Number(catRes.lastInsertRowid);
+
+  const provRes = db
+    .prepare(
+      `INSERT INTO providers (name, api_url, api_token, provider_type, is_active)
+       VALUES ('Timing Prov', 'https://mhd-game.com/api', 'timing-tok', 'meqdad', 1)`
+    )
+    .run();
+  const provId = Number(provRes.lastInsertRowid);
+
+  const prodRes = db
+    .prepare(
+      `INSERT INTO products (category_id, name_ar, name_en, price_usd, cost_usd, provider_id, provider_product_code, is_active)
+       VALUES (?, 'شحن اختبار توقيت', 'Timing Product', 5.0, 4.0, ?, '364', 1)`
+    )
+    .run(catId, provId);
+  const prodId = Number(prodRes.lastInsertRowid);
+
+  const nowMs = Math.floor(Date.now() / 1000) * 1000;
+  const createdAtSql = formatUtcSqliteTimestamp(nowMs - 45_000);
+  const validDoneSql = formatUtcSqliteTimestamp(nowMs - 15_000);
+
+  // 1. Bounded timestamp resolution accepts valid provider completed_at, ignores future/pre-creation dates
+  const boundedValid = resolveProviderFinalEventTimestamp({
+    entry: { status: 'done', completed_at: validDoneSql },
+    createdAt: createdAtSql,
+    canonicalStatus: 'completed',
+    nowMs,
+  });
+  assert.equal(boundedValid.completedAtSql, validDoneSql);
+  assert.equal(boundedValid.elapsedSec, 30);
+
+  const rejectedFuture = resolveProviderFinalEventTimestamp({
+    entry: { status: 'done', completed_at: formatUtcSqliteTimestamp(nowMs + 3600_000) },
+    createdAt: createdAtSql,
+    canonicalStatus: 'completed',
+    nowMs,
+  });
+  assert.equal(rejectedFuture.completedAtSql, formatUtcSqliteTimestamp(nowMs));
+  assert.equal(rejectedFuture.elapsedSec, 45);
+
+  const rejectedPreCreation = resolveProviderFinalEventTimestamp({
+    entry: { status: 'done', completed_at: formatUtcSqliteTimestamp(nowMs - 120_000) },
+    createdAt: createdAtSql,
+    canonicalStatus: 'completed',
+    nowMs,
+  });
+  assert.equal(rejectedPreCreation.completedAtSql, formatUtcSqliteTimestamp(nowMs));
+  assert.equal(rejectedPreCreation.elapsedSec, 45);
+
+  // 2. Async completion after initial dispatch (response_time_sec=1) updates to actual elapsed duration & keeps completed_at
+  const compIns = db
+    .prepare(
+      `INSERT INTO orders (order_code, order_uuid, user_id, product_id, product_name_ar, product_name_en, quantity, unit_price_usd, cost_price_usd, total_price_usd, customer_inputs_json, status, order_source, provider_id, response_time_sec, created_at)
+       VALUES ('ORD-TIME-DONE', '77777777-7777-4777-8777-777777777777', ?, ?, 'شحن اختبار توقيت', 'Timing Product', 1, 5, 4, 5, '{"playerId":"9911"}', 'processing', 'web', ?, 1, ?)`
+    )
+    .run(userId, prodId, provId, createdAtSql);
+  const compOrdId = Number(compIns.lastInsertRowid);
+
+  const compOutcome = applyExternalProviderOrderPayload(
+    compOrdId,
+    { id: provId, name: 'Timing Prov', provider_type: 'meqdad' },
+    { status: 'done', completed_at: validDoneSql, replay_api: ['DELIVERED-CODE-99'] },
+    ''
+  );
+  assert.equal(compOutcome.changed, true);
+  assert.equal(compOutcome.status, 'completed');
+
+  const compRow = db.prepare('SELECT status, completed_at, response_time_sec FROM orders WHERE id = ?').get(compOrdId) as {
+    status: string;
+    completed_at: string;
+    response_time_sec: number;
+  };
+  assert.equal(compRow.status, 'completed');
+  assert.equal(compRow.completed_at, validDoneSql);
+  assert.equal(compRow.response_time_sec, 30);
+
+  // 3. Rejection also sets completed_at and refunds atomically
+  db.prepare('UPDATE users SET balance_usd = 95 WHERE id = ?').run(userId);
+  const rejIns = db
+    .prepare(
+      `INSERT INTO orders (order_code, order_uuid, user_id, product_id, product_name_ar, product_name_en, quantity, unit_price_usd, cost_price_usd, total_price_usd, customer_inputs_json, status, order_source, provider_id, response_time_sec, created_at)
+       VALUES ('ORD-TIME-REJ', '88888888-8888-4888-8888-888888888888', ?, ?, 'شحن اختبار توقيت', 'Timing Product', 1, 5, 4, 5, '{"playerId":"9922"}', 'processing', 'web', ?, 1, ?)`
+    )
+    .run(userId, prodId, provId, createdAtSql);
+  const rejOrdId = Number(rejIns.lastInsertRowid);
+
+  const rejOutcome = applyExternalProviderOrderPayload(
+    rejOrdId,
+    { id: provId, name: 'Timing Prov', provider_type: 'meqdad' },
+    { status: 'reject', rejected_at: validDoneSql, message: 'Invalid player ID' },
+    ''
+  );
+  assert.equal(rejOutcome.changed, true);
+  assert.equal(rejOutcome.status, 'rejected');
+
+  const rejRow = db.prepare('SELECT status, completed_at, response_time_sec FROM orders WHERE id = ?').get(rejOrdId) as {
+    status: string;
+    completed_at: string;
+    response_time_sec: number;
+  };
+  assert.equal(rejRow.status, 'rejected');
+  assert.equal(rejRow.completed_at, validDoneSql);
+  assert.equal(rejRow.response_time_sec, 30);
+
+  const userAfterRej = db.prepare('SELECT balance_usd FROM users WHERE id = ?').get(userId) as { balance_usd: number };
+  assert.equal(userAfterRej.balance_usd, 100);
+});
+
 
 

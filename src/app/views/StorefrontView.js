@@ -10,7 +10,7 @@ let currentSlideIndex = 0;
 let level2SearchQuery = '';
 let level3SearchQuery = '';
 let level3AvailFilter = 'all'; // 'all' | 'available'
-const orderCooldownMap = new Map();
+const orderCooldownMap = state.orderCooldownMap || new Map();
 
 function normalizeTargetInputsKey(inputs) {
   if (!inputs || typeof inputs !== 'object' || Array.isArray(inputs)) return '';
@@ -150,6 +150,14 @@ function resolveProductImage(product) {
     curId = Number(cat.parent_id || 0);
   }
   return '';
+}
+
+function openProductPurchaseModal(product) {
+  if (!product) return;
+  setState({
+    selectedProduct: product,
+    modal: { type: 'product-order', data: product },
+  });
 }
 
 function getDescendantCategoryIds(categories, rootId) {
@@ -383,14 +391,14 @@ function getLayoutGridClasses(groupKey, defaults) {
     const isLegacyUntouched =
       Number(layout.cols_mobile) === 2 && String(layout.shape || '') === '1:1';
     const mobCount = isLegacyUntouched
-      ? 2
-      : Number(layout.cols_mobile || defaults.cols_mobile || 2);
+      ? 3
+      : Number(layout.cols_mobile || defaults.cols_mobile || 3);
     const mob =
       mobCount === 1
         ? 'grid-cols-1'
-        : mobCount >= 3
-          ? 'grid-cols-2 min-[520px]:grid-cols-3'
-          : 'grid-cols-2';
+        : mobCount === 2
+          ? 'grid-cols-2'
+          : 'grid-cols-3';
     const smClass = mobCount === 1 ? 'sm:grid-cols-2' : 'sm:grid-cols-3';
     const shape =
       layout.shape === '16:9'
@@ -404,9 +412,15 @@ function getLayoutGridClasses(groupKey, defaults) {
     };
   }
 
-  const mob = MOBILE_GRID_COLS[Number(layout.cols_mobile)] || MOBILE_GRID_COLS[defaults.cols_mobile];
-  const shape = layout.shape === '1:1' ? 'aspect-square' : 'aspect-[16/9]';
-  return { gridClass: `grid ${mob} sm:grid-cols-2 ${desk} gap-2.5 sm:gap-4`, shapeClass: shape };
+  const isLegacyProductsUntouched =
+    Number(layout.cols_mobile) === 1 && String(layout.shape || '') === '16:9';
+  const prodMobCount = isLegacyProductsUntouched
+    ? 3
+    : Number(layout.cols_mobile || defaults.cols_mobile || 3);
+  const mob = MOBILE_GRID_COLS[prodMobCount] || MOBILE_GRID_COLS[3];
+  const prodSmClass = prodMobCount === 1 ? 'sm:grid-cols-2' : 'sm:grid-cols-3';
+  const shape = layout.shape === '16:9' && !isLegacyProductsUntouched ? 'aspect-[16/9]' : 'aspect-square';
+  return { gridClass: `grid ${mob} ${prodSmClass} ${desk} gap-2 sm:gap-3.5`, shapeClass: shape };
 }
 
 function getPackageSquareGridClass() {
@@ -512,12 +526,12 @@ function renderProductCard(product) {
     'article',
     {
       'aria-disabled': available ? undefined : 'true',
-      className: `group min-w-0 w-full rounded-2xl overflow-hidden es-sky-card flex flex-col justify-between transition-all ${
+      className: `group min-w-0 w-full rounded-xl sm:rounded-2xl overflow-hidden es-sky-card flex flex-col justify-between transition-all ${
         available
           ? 'cursor-pointer hover:-translate-y-0.5'
           : 'cursor-not-allowed select-none opacity-60 grayscale-[45%] blur-[1.2px]'
       }`,
-      onClick: available ? () => navigate('product', { product }) : undefined,
+      onClick: available ? () => openProductPurchaseModal(product) : undefined,
     },
     el(
       'div',
@@ -529,35 +543,37 @@ function renderProductCard(product) {
       ),
       el(
         'div',
-        { className: 'p-4 pb-2 space-y-2' },
+        { className: 'p-2 sm:p-4 pb-1 sm:pb-2 space-y-1 sm:space-y-2' },
         el(
           'div',
-          { className: 'flex items-center justify-between gap-2 text-[11px] font-medium text-slate-500 dark:text-slate-400' },
+          { className: 'flex items-center justify-between gap-1 text-[10px] sm:text-[11px] font-medium text-slate-500 dark:text-slate-400' },
           el('span', { className: 'truncate', text: catName || '' }),
-          el('span', { className: 'shrink-0', text: delivery })
+          el('span', { className: 'hidden sm:inline shrink-0', text: delivery })
         ),
         el('h3', {
-          className: `text-base font-bold ${prodTitleColorCls} leading-snug line-clamp-2`,
+          className: `text-[11px] sm:text-base font-bold ${prodTitleColorCls} leading-snug line-clamp-2`,
           text: name,
         }),
         desc
           ? el('p', {
-              className: 'text-xs text-slate-600 dark:text-slate-300 line-clamp-2 leading-relaxed',
+              className: 'hidden sm:line-clamp-2 text-xs text-slate-600 dark:text-slate-300 leading-relaxed',
               text: desc,
             })
           : null,
         el(
           'div',
-          { className: 'flex items-center gap-1.5 pt-0.5 text-[11px] font-semibold' },
+          { className: 'flex items-center gap-1 sm:gap-1.5 pt-0.5 text-[10px] sm:text-[11px] font-semibold' },
           el('span', {
-            className: `w-2 h-2 rounded-full shrink-0 ${
+            className: `w-1.5 h-1.5 sm:w-2 sm:h-2 rounded-full shrink-0 ${
               available ? 'bg-emerald-500' : 'bg-rose-500'
             }`,
           }),
           el('span', {
-            className: available
-              ? 'text-emerald-600 dark:text-emerald-400'
-              : 'text-rose-600 dark:text-rose-400',
+            className: `truncate ${
+              available
+                ? 'text-emerald-600 dark:text-emerald-400'
+                : 'text-rose-600 dark:text-rose-400'
+            }`,
             text: statusText,
           })
         )
@@ -566,28 +582,28 @@ function renderProductCard(product) {
     el(
       'div',
       {
-        className: `mx-4 mb-4 mt-2 pt-3 border-t border-sky-100 dark:border-slate-800 flex items-center justify-between gap-3 ${
+        className: `mx-2 sm:mx-4 mb-2 sm:mb-4 mt-1.5 sm:mt-2 pt-2 sm:pt-3 border-t border-sky-100 dark:border-slate-800 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-1.5 sm:gap-3 ${
           available ? '' : 'pointer-events-none'
         }`,
       },
       el(
         'div',
-        { className: 'flex flex-col' },
+        { className: 'flex flex-col min-w-0' },
         el('span', {
-          className: `text-base font-bold font-mono-num ${prodPriceColorCls}`,
+          className: `text-[11px] sm:text-base font-bold font-mono-num truncate ${prodPriceColorCls}`,
           text: formatMoney(effectivePrice, currency, rates),
         }),
         hasDiscount
           ? el('span', {
-              className: 'text-[11px] font-mono-num text-slate-400 dark:text-slate-500 line-through',
+              className: 'text-[9px] sm:text-[11px] font-mono-num text-slate-400 dark:text-slate-500 line-through',
               text: formatMoney(basePrice, currency, rates),
             })
           : null
       ),
       el('span', {
         className: available
-          ? 'px-3.5 py-1.5 rounded-xl bg-gradient-to-r from-[#0284C7] to-[#0EA5E9] text-white text-xs font-bold transition-opacity group-hover:opacity-95 whitespace-nowrap shadow-xs'
-          : 'px-3.5 py-1.5 rounded-xl bg-slate-100 dark:bg-[#0B0F17] text-slate-400 dark:text-slate-500 text-xs font-semibold whitespace-nowrap',
+          ? 'text-center px-2 sm:px-3.5 py-1 sm:py-1.5 rounded-lg sm:rounded-xl bg-gradient-to-r from-[#0284C7] to-[#0EA5E9] text-white text-[10px] sm:text-xs font-bold transition-opacity group-hover:opacity-95 whitespace-nowrap shadow-xs'
+          : 'text-center px-2 sm:px-3.5 py-1 sm:py-1.5 rounded-lg sm:rounded-xl bg-slate-100 dark:bg-[#0B0F17] text-slate-400 dark:text-slate-500 text-[10px] sm:text-xs font-semibold whitespace-nowrap',
         text: available ? (lang === 'ar' ? 'طلب الآن' : 'Order') : t(lang, 'unavailableNow'),
       })
     )
@@ -631,12 +647,12 @@ function renderSquarePackageTile(product, categoryFallbackImage = '', options = 
           ? 'cursor-pointer hover:-translate-y-0.5'
           : 'cursor-not-allowed select-none opacity-65 grayscale-[40%]'
       }`,
-      onClick: available ? () => navigate('product', { product }) : undefined,
+      onClick: available ? () => openProductPurchaseModal(product) : undefined,
       onKeydown: available
         ? (e) => {
             if (e.key === 'Enter' || e.key === ' ') {
               e.preventDefault();
-              navigate('product', { product });
+              openProductPurchaseModal(product);
             }
           }
         : undefined,
@@ -662,12 +678,12 @@ function renderSquarePackageTile(product, categoryFallbackImage = '', options = 
     el(
       'div',
       {
-        className: `p-2 sm:p-3 flex-1 flex flex-col justify-between gap-1.5 text-center ${
+        className: `p-1.5 sm:p-3 flex-1 flex flex-col justify-between gap-1 sm:gap-1.5 text-center ${
           available ? '' : 'pointer-events-none'
         }`,
       },
       el('h3', {
-        className: `text-[11px] sm:text-xs font-bold ${prodTitleColorCls} leading-tight line-clamp-2 min-h-[1.85rem] flex items-center justify-center`,
+        className: `text-[11px] sm:text-xs font-bold ${prodTitleColorCls} leading-tight line-clamp-2 min-h-[1.75rem] sm:min-h-[1.85rem] flex items-center justify-center`,
         text: name,
       }),
       el(
@@ -687,9 +703,9 @@ function renderSquarePackageTile(product, categoryFallbackImage = '', options = 
       el('span', {
         className: available
           ? selected
-            ? 'w-full py-1.5 px-1.5 sm:px-2.5 rounded-lg bg-[#0284C7] text-white text-[10px] sm:text-xs font-bold transition-colors whitespace-nowrap shadow-xs'
-            : 'w-full py-1.5 px-1.5 sm:px-2.5 rounded-lg bg-gradient-to-r from-[#0284C7] to-[#0EA5E9] group-hover:opacity-95 text-white text-[10px] sm:text-xs font-bold transition-opacity whitespace-nowrap shadow-xs'
-          : 'w-full py-1.5 px-1.5 sm:px-2.5 rounded-lg bg-slate-100 dark:bg-[#0B0F17] text-slate-400 dark:text-slate-500 text-[10px] sm:text-xs font-semibold whitespace-nowrap',
+            ? 'w-full py-1 sm:py-1.5 px-1.5 sm:px-2.5 rounded-lg bg-[#0284C7] text-white text-[10px] sm:text-xs font-bold transition-colors whitespace-nowrap shadow-xs'
+            : 'w-full py-1 sm:py-1.5 px-1.5 sm:px-2.5 rounded-lg bg-gradient-to-r from-[#0284C7] to-[#0EA5E9] group-hover:opacity-95 text-white text-[10px] sm:text-xs font-bold transition-opacity whitespace-nowrap shadow-xs'
+          : 'w-full py-1 sm:py-1.5 px-1.5 sm:px-2.5 rounded-lg bg-slate-100 dark:bg-[#0B0F17] text-slate-400 dark:text-slate-500 text-[10px] sm:text-xs font-semibold whitespace-nowrap',
         text: available
           ? selected
             ? isAr
@@ -735,7 +751,7 @@ function renderFullBleedCategoryTile(cat, shapeClass, _subtitleText, onClick, op
     el(
       'div',
       {
-        className: `w-full ${imageAspectClass} rounded-2xl overflow-hidden bg-sky-50/70 dark:bg-[#0B0F17] shadow-[0_8px_20px_-10px_rgba(2,132,199,0.28)] dark:shadow-[0_10px_24px_-10px_rgba(0,0,0,0.75)] group-hover:-translate-y-0.5 group-hover:shadow-[0_14px_28px_-10px_rgba(14,165,233,0.38)] transition-all duration-200`,
+        className: `w-full ${imageAspectClass} rounded-xl sm:rounded-2xl overflow-hidden bg-sky-50/70 dark:bg-[#0B0F17] shadow-[0_8px_20px_-10px_rgba(2,132,199,0.28)] dark:shadow-[0_10px_24px_-10px_rgba(0,0,0,0.75)] group-hover:-translate-y-0.5 group-hover:shadow-[0_14px_28px_-10px_rgba(14,165,233,0.38)] transition-all duration-200`,
       },
       renderFullBleedCover(cat.image_url, title, cat.icon_key || 'grid', 'group-hover:scale-[1.04]', {
         ...options,
@@ -743,7 +759,7 @@ function renderFullBleedCategoryTile(cat, shapeClass, _subtitleText, onClick, op
       })
     ),
     el('h3', {
-      className: `w-full pt-2 px-1 text-xs sm:text-[13.5px] font-bold ${catTitleColorCls} leading-[1.25] text-center line-clamp-2 break-words`,
+      className: `w-full pt-1.5 sm:pt-2 px-0.5 sm:px-1 text-[11px] sm:text-[13.5px] font-bold ${catTitleColorCls} leading-[1.28] text-center line-clamp-2 break-words`,
       text: title,
     })
   );
@@ -1530,6 +1546,7 @@ export function renderProductOrderView() {
 
   let quantity = qtyMode === 'fixed' ? 1 : qtyMode === 'discrete' ? discreteQtyValues[0] : rangeMin;
   const fieldInputs = {};
+  const userBalanceUsd = Number(user?.balance_usd ?? 0);
 
   const totalDisplay = el('span', {
     className: 'text-xl font-bold font-mono-num text-[#0284C7] dark:text-[#38BDF8]',
@@ -1540,6 +1557,29 @@ export function renderProductOrderView() {
     className: 'text-xs font-mono-num text-slate-500 dark:text-slate-400',
     text: `(${formatUsdPrecise(unitPriceUsd * quantity)} USD)`,
   });
+
+  const balanceValueDisplay = el('span', {
+    className: `text-base font-bold font-mono-num ${
+      user
+        ? 'text-emerald-600 dark:text-emerald-400'
+        : 'text-slate-500 dark:text-slate-400'
+    }`,
+    text: user
+      ? formatMoney(userBalanceUsd, currency, rates)
+      : lang === 'ar'
+        ? 'غير مسجل'
+        : 'Sign in',
+  });
+
+  const insufficientBalanceAlert = el(
+    'div',
+    {
+      className:
+        'hidden rounded-xl border border-rose-300 dark:border-rose-800 bg-rose-50 dark:bg-rose-950/40 px-4 py-2.5 flex items-center justify-center gap-2 text-xs font-bold text-rose-600 dark:text-rose-300',
+    },
+    svgIcon('alert', 'w-4 h-4 shrink-0'),
+    el('span', { text: lang === 'ar' ? 'رصيد غير كافٍ' : 'Insufficient balance' })
+  );
 
   const qtyInput = el('input', {
     type: 'number',
@@ -1562,9 +1602,17 @@ export function renderProductOrderView() {
 
   function updateTotal() {
     const total = unitPriceUsd * quantity;
+    const isInsufficient = Boolean(user) && total - userBalanceUsd > 1e-6;
     totalDisplay.textContent = formatMoney(total, currency, rates);
     usdSubDisplay.textContent = `(${formatUsdPrecise(total)} USD)`;
+    totalDisplay.className = `text-xl font-bold font-mono-num ${
+      isInsufficient
+        ? 'text-rose-600 dark:text-rose-400'
+        : 'text-[#0284C7] dark:text-[#38BDF8]'
+    }`;
+    insufficientBalanceAlert.classList.toggle('hidden', !isInsufficient);
   }
+  updateTotal();
 
   const discreteBtnsContainer = el('div', { className: 'flex flex-wrap gap-2' });
   const renderDiscreteQtyButtons = () => {
@@ -1600,6 +1648,17 @@ export function renderProductOrderView() {
   });
 
   let isSubmittingOrder = false;
+  const inlineSubmitBtn = el('button', {
+    type: 'submit',
+    disabled: !available,
+    className:
+      'w-full py-3.5 px-5 rounded-xl bg-gradient-to-r from-[#0284C7] to-[#0EA5E9] hover:opacity-95 disabled:from-slate-400 disabled:to-slate-500 disabled:cursor-not-allowed text-white text-sm font-semibold shadow-sm shadow-sky-600/25 transition-all cursor-pointer',
+    text: !available
+      ? t(lang, 'unavailableNow')
+      : user
+        ? t(lang, 'confirmPurchase')
+        : t(lang, 'loginToPurchase'),
+  });
 
   const handleOrderSubmit = async (e) => {
     e.preventDefault();
@@ -1636,6 +1695,7 @@ export function renderProductOrderView() {
     }
 
     isSubmittingOrder = true;
+    inlineSubmitBtn.disabled = true;
     // UI-only transient feedback: decoupled from API/provider request & response flow
     showOrderDispatchedToast({ lang });
 
@@ -1677,6 +1737,7 @@ export function renderProductOrderView() {
       setState({ modal: { type: 'order-failed', data: { message: err.message } } });
     } finally {
       isSubmittingOrder = false;
+      if (inlineSubmitBtn.isConnected) inlineSubmitBtn.disabled = !available;
     }
   };
 
@@ -1878,7 +1939,8 @@ export function renderProductOrderView() {
                       'w-10 h-10 rounded-xl border border-sky-200 dark:border-slate-700 bg-white dark:bg-[#0B0F17] text-base font-bold text-slate-800 dark:text-white hover:bg-sky-50 dark:hover:border-[#0EA5E9] cursor-pointer disabled:opacity-50',
                     text: '-',
                     onClick: () => {
-                      quantity = Math.max(rangeMin, quantity - 1);
+                      const next = hasDecimalRange ? Number((quantity - 1).toFixed(4)) : quantity - 1;
+                      quantity = Math.max(rangeMin, next);
                       qtyInput.value = quantity;
                       updateTotal();
                     },
@@ -1891,7 +1953,8 @@ export function renderProductOrderView() {
                       'w-10 h-10 rounded-xl border border-sky-200 dark:border-slate-700 bg-white dark:bg-[#0B0F17] text-base font-bold text-slate-800 dark:text-white hover:bg-sky-50 dark:hover:border-[#0EA5E9] cursor-pointer disabled:opacity-50',
                     text: '+',
                     onClick: () => {
-                      quantity = Math.min(rangeMax, quantity + 1);
+                      const next = hasDecimalRange ? Number((quantity + 1).toFixed(4)) : quantity + 1;
+                      quantity = Math.min(rangeMax, next);
                       qtyInput.value = quantity;
                       updateTotal();
                     },
@@ -1899,32 +1962,37 @@ export function renderProductOrderView() {
                 )
               ),
 
-        // Total Summary Box
+        // Total & Balance Summary Box (Blue Branded)
         el(
           'div',
           {
             className:
-              'rounded-xl bg-sky-50/80 dark:bg-[#0B0F17] border border-sky-200 dark:border-slate-800 p-4 flex items-center justify-between gap-4',
+              'rounded-2xl bg-sky-50/80 dark:bg-[#0B0F17] border border-sky-200 dark:border-sky-800/60 p-4 space-y-2.5',
           },
-          el('span', {
-            className: 'text-sm font-semibold text-slate-800 dark:text-white',
-            text: t(lang, 'totalPrice'),
-          }),
-          el('div', { className: 'text-end' }, totalDisplay, el('div', {}, usdSubDisplay))
+          el(
+            'div',
+            { className: 'flex items-center justify-between gap-4' },
+            el('span', {
+              className: 'text-sm font-semibold text-slate-800 dark:text-white',
+              text: lang === 'ar' ? 'الإجمالي:' : 'Total:',
+            }),
+            el('div', { className: 'text-end' }, totalDisplay, el('div', {}, usdSubDisplay))
+          ),
+          el(
+            'div',
+            { className: 'flex items-center justify-between gap-4 pt-2 border-t border-sky-100 dark:border-slate-800' },
+            el('span', {
+              className: 'text-sm font-semibold text-slate-800 dark:text-white',
+              text: lang === 'ar' ? 'رصيدك:' : 'Your Balance:',
+            }),
+            balanceValueDisplay
+          )
         ),
 
+        insufficientBalanceAlert,
+
         // Primary Confirm CTA
-        el('button', {
-          type: 'submit',
-          disabled: !available,
-          className:
-            'w-full py-3.5 px-5 rounded-xl bg-gradient-to-r from-[#0284C7] to-[#0EA5E9] hover:opacity-95 disabled:from-slate-400 disabled:to-slate-500 disabled:cursor-not-allowed text-white text-sm font-semibold shadow-sm shadow-sky-600/25 transition-all cursor-pointer',
-          text: !available
-            ? t(lang, 'unavailableNow')
-            : user
-              ? t(lang, 'confirmPurchase')
-              : t(lang, 'loginToPurchase'),
-        })
+        inlineSubmitBtn
       )
     ),
 

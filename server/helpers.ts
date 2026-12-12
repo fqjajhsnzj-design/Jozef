@@ -25,6 +25,7 @@ import {
   extractOrderEntryFromStatusResponse,
   extractPaginationNextStep,
   extractRawStatusValue,
+  formatUtcSqliteTimestamp,
   getCachedProviderCatalog,
   isProviderRateLimitError,
   isRateLimitPayloadOrStatus,
@@ -35,6 +36,7 @@ import {
   resolveCatalogProtocolMode,
   resolveClientApiBaseRoot,
   resolveClientApiEndpointRoot,
+  resolveProviderFinalEventTimestamp,
   serializeRawProviderResponse,
   setCachedProviderCatalog,
   sharedProviderRateLimiter,
@@ -1277,12 +1279,13 @@ function refundOrderAtomically(
   rejectNote: string,
   elapsedSec?: number,
   providerErrorCode = '',
-  providerLastError = ''
+  providerLastError = '',
+  completedAtSql?: string
 ): void {
   db.exec('BEGIN IMMEDIATE');
   try {
     const curOrd = db
-      .prepare('SELECT id, user_id, order_code, status, total_price_usd, response_time_sec FROM orders WHERE id = ?')
+      .prepare('SELECT id, user_id, order_code, status, total_price_usd, created_at, response_time_sec FROM orders WHERE id = ?')
       .get(orderId) as
       | {
           id: number;
@@ -1290,6 +1293,7 @@ function refundOrderAtomically(
           order_code: string;
           status: string;
           total_price_usd: number;
+          created_at?: string;
           response_time_sec: number;
         }
       | undefined;
@@ -1307,6 +1311,19 @@ function refundOrderAtomically(
     const cleanRaw = String(rawResponse || '').slice(0, 60000);
     const cleanNormStatus = normalizedStatus || 'cancelled';
     const cleanNote = String(rejectNote || cleanReply || '').trim().slice(0, 16000);
+    const finalCompletedAtSql =
+      completedAtSql && /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/.test(completedAtSql)
+        ? completedAtSql
+        : formatUtcSqliteTimestamp(Date.now());
+    const computedElapsed = (() => {
+      if (typeof elapsedSec === 'number') return elapsedSec;
+      const cMs = Date.parse(`${String(curOrd.created_at || '').replace(' ', 'T')}Z`);
+      const eMs = Date.parse(`${finalCompletedAtSql.replace(' ', 'T')}Z`);
+      if (Number.isFinite(cMs) && Number.isFinite(eMs)) {
+        return Math.max(1, Math.round((eMs - cMs) / 1000));
+      }
+      return null;
+    })();
 
     db.prepare(
       `UPDATE orders
@@ -1321,7 +1338,8 @@ function refundOrderAtomically(
            api_order_id = CASE WHEN ? != '' THEN ? ELSE api_order_id END,
            response_time_sec = COALESCE(?, response_time_sec),
            admin_note = ?,
-           provider_last_checked_at = datetime('now')
+           provider_last_checked_at = datetime('now'),
+           completed_at = COALESCE(completed_at, ?)
        WHERE id = ?`
     ).run(
       providerStatus,
@@ -1337,8 +1355,9 @@ function refundOrderAtomically(
       cleanRaw,
       extOrderId,
       extOrderId,
-      typeof elapsedSec === 'number' ? elapsedSec : null,
+      computedElapsed,
       cleanNote,
+      finalCompletedAtSql,
       curOrd.id
     );
 
@@ -1382,6 +1401,7 @@ export async function dispatchOrderToExternalProvider(orderId: number): Promise<
         quantity: number;
         total_price_usd: number;
         status: string;
+        created_at?: string;
         customer_inputs_json: string;
         provider_id: number | null;
         prod_provider_id: number | null;
@@ -1510,6 +1530,12 @@ export async function dispatchOrderToExternalProvider(orderId: number): Promise<
         fullReason
       );
       const provStatusVal = statusNorm.legacy === 'fail' ? 'fail' : 'reject';
+      const eventTiming = resolveProviderFinalEventTimestamp({
+        entry: Object.keys(inner).length > 0 ? inner : rawObj,
+        fullPayload: parsed,
+        createdAt: ord.created_at || startedAt,
+        canonicalStatus: canonicalForExtraction || 'failed',
+      });
       refundOrderAtomically(
         ord.id,
         provStatusVal,
@@ -1518,9 +1544,10 @@ export async function dispatchOrderToExternalProvider(orderId: number): Promise<
         extractedReply || fullReason,
         serializedRaw,
         rejectNote,
-        elapsedSec,
+        Math.max(elapsedSec, eventTiming.elapsedSec),
         errCode,
-        ''
+        '',
+        eventTiming.completedAtSql
       );
       if (['100', '111', '120', '121', '122', '123', '130', '401', '402', '403', '429', '500', '502', '503'].includes(errCode) || res.status >= 500) {
         try {
@@ -1561,6 +1588,15 @@ export async function dispatchOrderToExternalProvider(orderId: number): Promise<
           (res.ok ? `تم الإرسال إلى المزود (${prov.name})` : `استجابة المزود (${res.status})`);
 
     const errOnHttp = !res.ok ? `HTTP ${res.status} أثناء الإرسال للمزود` : '';
+    const completedTiming =
+      nextStatus === 'completed'
+        ? resolveProviderFinalEventTimestamp({
+            entry: Object.keys(inner).length > 0 ? inner : rawObj,
+            fullPayload: parsed,
+            createdAt: ord.created_at || startedAt,
+            canonicalStatus: 'completed',
+          })
+        : null;
 
     db.prepare(
       `UPDATE orders
@@ -1577,7 +1613,7 @@ export async function dispatchOrderToExternalProvider(orderId: number): Promise<
            response_time_sec = ?,
            admin_note = ?,
            provider_last_checked_at = datetime('now'),
-           completed_at = CASE WHEN ? = 'completed' THEN COALESCE(completed_at, datetime('now')) ELSE completed_at END
+           completed_at = CASE WHEN ? = 'completed' THEN COALESCE(completed_at, ?) ELSE completed_at END
        WHERE id = ?`
     ).run(
       nextStatus,
@@ -1595,9 +1631,10 @@ export async function dispatchOrderToExternalProvider(orderId: number): Promise<
       extractedReply,
       serializedRaw,
       serializedRaw,
-      elapsedSec,
+      completedTiming ? Math.max(elapsedSec, completedTiming.elapsedSec) : elapsedSec,
       note.slice(0, 16000),
       nextStatus,
+      completedTiming ? completedTiming.completedAtSql : formatUtcSqliteTimestamp(Date.now()),
       ord.id
     );
     if (nextStatus === 'completed') {
@@ -1754,6 +1791,12 @@ export function applyExternalProviderOrderPayload(
       msgDefaults.default_reject_reply,
       combinedProvReason
     );
+    const rejectTiming = resolveProviderFinalEventTimestamp({
+      entry,
+      fullPayload: parsedPayload,
+      createdAt: ord.created_at,
+      canonicalStatus: statusNorm.canonical,
+    });
     refundOrderAtomically(
       ord.id,
       statusNorm.legacy || 'reject',
@@ -1762,9 +1805,10 @@ export function applyExternalProviderOrderPayload(
       extractedReply || combinedProvReason,
       serializedRaw,
       rejectNote,
-      elapsedOverride,
+      typeof elapsedOverride === 'number' ? elapsedOverride : rejectTiming.elapsedSec,
       errCode,
-      ''
+      '',
+      rejectTiming.completedAtSql
     );
     return {
       ok: true,
@@ -1781,15 +1825,16 @@ export function applyExternalProviderOrderPayload(
       ptypeNorm === 'technorex' ||
       (ptypeNorm === 'meqdad' && Boolean(extractedReply)));
   if (statusNorm.canonical === 'completed' || isCompletedOnAccept) {
-    const createdMs = Date.parse(`${ord.created_at.replace(' ', 'T')}Z`);
+    const completedTiming = resolveProviderFinalEventTimestamp({
+      entry,
+      fullPayload: parsedPayload,
+      createdAt: ord.created_at,
+      canonicalStatus: 'completed',
+    });
     const elapsedSec =
       typeof elapsedOverride === 'number'
         ? elapsedOverride
-        : Number(ord.response_time_sec || 0) > 0
-          ? Number(ord.response_time_sec)
-          : Number.isFinite(createdMs)
-            ? Math.max(1, Math.round((Date.now() - createdMs) / 1000))
-            : 2;
+        : completedTiming.elapsedSec;
 
     const doneNote = buildOrderFinalNoteWithSiteDefault(
       extractedReply,
@@ -1811,7 +1856,7 @@ export function applyExternalProviderOrderPayload(
            admin_note = CASE WHEN ? != '' THEN ? ELSE admin_note END,
            response_time_sec = ?,
            provider_last_checked_at = datetime('now'),
-           completed_at = COALESCE(completed_at, datetime('now'))
+           completed_at = COALESCE(completed_at, ?)
        WHERE id = ? AND status IN ('pending', 'processing')`
     ).run(
       statusNorm.legacy || 'done',
@@ -1828,6 +1873,7 @@ export function applyExternalProviderOrderPayload(
       doneNote.slice(0, 16000),
       doneNote.slice(0, 16000),
       elapsedSec,
+      completedTiming.completedAtSql,
       ord.id
     );
     try {

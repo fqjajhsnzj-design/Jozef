@@ -1,5 +1,5 @@
 import { clear, el, isSafeHref, isSafeImagePreviewUrl, renderSafeRichText } from '../dom.js';
-import { formatMoney, formatUsdPrecise, getOrderDurationInfo, t } from '../i18n.js';
+import { formatMoney, formatOrderTimestamp, formatUsdPrecise, getOrderDurationInfo, t } from '../i18n.js';
 import { compressImageToWebp } from '../imageUtils.js';
 import { svgIcon } from '../icons.js';
 import {
@@ -528,9 +528,19 @@ export function renderAdminView() {
             text: isAr ? 'اختبار الإيداع التلقائي' : 'Auto-Deposit Test',
             onClick: async () => {
               try {
+                const autoMethods = (state.adminPaymentMethods || []).filter(
+                  (m) => String(m.deposit_type || '').toLowerCase() === 'automatic'
+                );
+                const preferredAuto =
+                  autoMethods.find((m) => Number(m.is_active ?? 1) === 1) || autoMethods[0];
+                const hasLiveSam = Boolean(preferredAuto?.has_sam_token || preferredAuto?.sam_wallet_id);
                 const res = await apiFetch('/api/admin/auto-deposit-sandbox/run-suite', {
                   method: 'POST',
-                  body: { provider_preset: 'syriatel' },
+                  body: {
+                    provider_preset: preferredAuto?.sam_provider || 'syriatel',
+                    ...(preferredAuto ? { method_id: Number(preferredAuto.id) } : {}),
+                    ...(hasLiveSam ? { include_live_sam: true } : {}),
+                  },
                 });
                 const fresh = await apiFetch('/api/admin/auto-deposit-sandbox', { silent: true }).catch(() => null);
                 setState({
@@ -541,13 +551,14 @@ export function renderAdminView() {
                     config: res?.config || fresh?.config || state.adminAutoDepositSandbox?.config,
                     stats: res?.stats || fresh?.stats || state.adminAutoDepositSandbox?.stats,
                     lastReport: res?.report || null,
+                    samLiveReport: res?.sam_live_check || null,
                     selectedRunId: res?.run_id || null,
                   },
                 });
                 showToast(
                   isAr
-                    ? 'تم تشغيل اختبار الإيداع التلقائي (سيريتل كاش) وعرض التفاصيل'
-                    : 'Auto-Deposit Syriatel Cash test completed',
+                    ? 'تم تشغيل اختبار الإيداع التلقائي وعرض تفاصيل Sam API والاختبارات'
+                    : 'Auto-Deposit test completed with Sam API & sandbox details',
                   res?.report?.passed ? 'success' : 'error'
                 );
               } catch (err) {
@@ -701,7 +712,18 @@ export function renderAdminView() {
           'w-full rounded-xl border border-sky-200 dark:border-slate-700 bg-white dark:bg-[#0B0F17] px-3 py-2 text-xs font-mono-num text-slate-900 dark:text-white placeholder:text-slate-400 dark:placeholder:text-slate-500',
       });
 
+      let isRunningOrderAction = false;
+      const actionButtonsToLock = [];
+      const setOrderActionsDisabled = (locked) => {
+        for (const b of actionButtonsToLock) {
+          if (b && b.isConnected) b.disabled = locked;
+        }
+      };
+
       const runOrderUpdate = async (targetStatus, successMsg) => {
+        if (isRunningOrderAction) return;
+        isRunningOrderAction = true;
+        setOrderActionsDisabled(true);
         try {
           const res = await apiFetch(`/api/admin/orders/${ord.id}`, {
             method: 'PATCH',
@@ -718,6 +740,9 @@ export function renderAdminView() {
           await loadAdminData();
         } catch (err) {
           showToast(err.message, 'error');
+        } finally {
+          isRunningOrderAction = false;
+          setOrderActionsDisabled(false);
         }
       };
 
@@ -739,7 +764,7 @@ export function renderAdminView() {
             }),
             el('p', {
               className: 'text-xs text-slate-600 dark:text-slate-300',
-              text: `@${ord.username} (${ord.email}) · ${ord.created_at}`,
+              text: `@${ord.username} (${ord.email}) · ${formatOrderTimestamp(ord.created_at)}`,
             })
           ),
           el(
@@ -796,8 +821,20 @@ export function renderAdminView() {
               }),
               ord.completed_at
                 ? el('span', {
-                    className: 'font-mono-num text-emerald-600 dark:text-emerald-400',
-                    text: `· ${isAr ? 'اكتمل في:' : 'Completed:'} ${ord.completed_at}`,
+                    className: `font-mono-num ${
+                      ord.status === 'rejected'
+                        ? 'text-rose-600 dark:text-rose-400'
+                        : 'text-emerald-600 dark:text-emerald-400'
+                    }`,
+                    text: `· ${
+                      ord.status === 'rejected'
+                        ? isAr
+                          ? 'رُفض في:'
+                          : 'Rejected:'
+                        : isAr
+                          ? 'اكتمل في:'
+                          : 'Completed:'
+                    } ${formatOrderTimestamp(ord.completed_at)}`,
                   })
                 : null
             );
@@ -840,7 +877,7 @@ export function renderAdminView() {
                       'div',
                       {},
                       el('p', { className: 'text-[10px] text-slate-500 dark:text-slate-400', text: isAr ? 'آخر فحص من المزود' : 'Last Provider Check' }),
-                      el('p', { dir: 'ltr', className: 'font-mono-num font-semibold text-slate-700 dark:text-slate-300', text: ord.provider_last_checked_at })
+                      el('p', { dir: 'ltr', className: 'font-mono-num font-semibold text-slate-700 dark:text-slate-300', text: formatOrderTimestamp(ord.provider_last_checked_at) })
                     )
                   : null
               ),
@@ -978,31 +1015,32 @@ export function renderAdminView() {
           ),
           noteInput
         ),
-        el(
-          'div',
-          { className: 'flex flex-wrap items-center gap-2 pt-2 border-t border-sky-100 dark:border-slate-800' },
-          el('button', {
+        (() => {
+          const completeBtn = el('button', {
             type: 'button',
             className:
-              'px-3.5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold cursor-pointer whitespace-nowrap',
+              'px-3.5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 disabled:opacity-60 disabled:cursor-not-allowed text-white text-xs font-semibold cursor-pointer whitespace-nowrap',
             text: isAr ? 'إكمال الطلب' : 'Complete Order',
             onClick: () => runOrderUpdate('completed', isAr ? 'تم إكمال الطلب بنجاح' : 'Order completed'),
-          }),
-          el('button', {
+          });
+          const rejectBtn = el('button', {
             type: 'button',
             className:
-              'px-3.5 py-2 rounded-xl bg-rose-600 hover:bg-rose-500 text-white text-xs font-semibold cursor-pointer whitespace-nowrap',
+              'px-3.5 py-2 rounded-xl bg-rose-600 hover:bg-rose-500 disabled:opacity-60 disabled:cursor-not-allowed text-white text-xs font-semibold cursor-pointer whitespace-nowrap',
             text: isAr ? 'رفض واسترجاع الرصيد' : 'Reject & Refund',
             onClick: () =>
               runOrderUpdate('rejected', isAr ? 'تم رفض الطلب واسترجاع الرصيد تلقائياً' : 'Order rejected & refunded'),
-          }),
-          ord.provider_id
+          });
+          const checkBtn = ord.provider_id
             ? el('button', {
                 type: 'button',
                 className:
-                  'px-3.5 py-2 rounded-xl bg-[#0284C7] hover:bg-[#0EA5E9] text-white text-xs font-semibold cursor-pointer whitespace-nowrap',
+                  'px-3.5 py-2 rounded-xl bg-[#0284C7] hover:bg-[#0EA5E9] disabled:opacity-60 disabled:cursor-not-allowed text-white text-xs font-semibold cursor-pointer whitespace-nowrap',
                 text: isAr ? 'فحص حالة المزود' : 'Check Provider Status',
                 onClick: async () => {
+                  if (isRunningOrderAction) return;
+                  isRunningOrderAction = true;
+                  setOrderActionsDisabled(true);
                   try {
                     const res = await apiFetch(`/api/admin/orders/${ord.id}/check-provider`, { method: 'POST' });
                     if (res.order) {
@@ -1021,16 +1059,22 @@ export function renderAdminView() {
                     await loadAdminData();
                   } catch (err) {
                     showToast(err.message, 'error');
+                  } finally {
+                    isRunningOrderAction = false;
+                    setOrderActionsDisabled(false);
                   }
                 },
               })
-            : null,
-          el('button', {
+            : null;
+          const resendBtn = el('button', {
             type: 'button',
             className:
-              'px-3.5 py-2 rounded-xl bg-amber-600 hover:bg-amber-500 text-white text-xs font-semibold cursor-pointer whitespace-nowrap',
+              'px-3.5 py-2 rounded-xl bg-amber-600 hover:bg-amber-500 disabled:opacity-60 disabled:cursor-not-allowed text-white text-xs font-semibold cursor-pointer whitespace-nowrap',
             text: isAr ? `إعادة إرسال للمزود (${ord.provider_resend_count || 0})` : `Resend to Provider (${ord.provider_resend_count || 0})`,
             onClick: async () => {
+              if (isRunningOrderAction) return;
+              isRunningOrderAction = true;
+              setOrderActionsDisabled(true);
               try {
                 const res = await apiFetch(`/api/admin/orders/${ord.id}/resend`, { method: 'POST' });
                 setState({ selectedAdminOrder: { ...ord, ...res.order } });
@@ -1038,17 +1082,30 @@ export function renderAdminView() {
                 await loadAdminData();
               } catch (err) {
                 showToast(err.message, 'error');
+              } finally {
+                isRunningOrderAction = false;
+                setOrderActionsDisabled(false);
               }
             },
-          }),
-          el('button', {
+          });
+          const saveNoteBtn = el('button', {
             type: 'button',
             className:
-              'px-3.5 py-2 rounded-xl bg-[#0284C7] hover:bg-[#0EA5E9] text-white text-xs font-semibold cursor-pointer whitespace-nowrap',
+              'px-3.5 py-2 rounded-xl bg-[#0284C7] hover:bg-[#0EA5E9] disabled:opacity-60 disabled:cursor-not-allowed text-white text-xs font-semibold cursor-pointer whitespace-nowrap',
             text: isAr ? 'حفظ رد/ملاحظة' : 'Save Reply/Note',
             onClick: () => runOrderUpdate(ord.status, isAr ? 'تم حفظ الملاحظة' : 'Reply saved'),
-          })
-        )
+          });
+          actionButtonsToLock.push(completeBtn, rejectBtn, checkBtn, resendBtn, saveNoteBtn);
+          return el(
+            'div',
+            { className: 'flex flex-wrap items-center gap-2 pt-2 border-t border-sky-100 dark:border-slate-800' },
+            completeBtn,
+            rejectBtn,
+            checkBtn,
+            resendBtn,
+            saveNoteBtn
+          );
+        })()
       );
     };
 
@@ -1187,7 +1244,7 @@ export function renderAdminView() {
                   }),
                   el('p', {
                     className: 'text-xs font-mono-num text-slate-500 dark:text-slate-400',
-                    text: `${ord.created_at} · ${formatUsdPrecise(ord.total_price_usd)} USD`,
+                    text: `${formatOrderTimestamp(ord.created_at)} · ${formatUsdPrecise(ord.total_price_usd)} USD`,
                   })
                 ),
                 el('button', {

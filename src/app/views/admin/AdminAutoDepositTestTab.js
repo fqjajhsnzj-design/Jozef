@@ -17,6 +17,18 @@ const uiDraft = {
   runningSim: false,
   cleaning: false,
   togglingConfig: false,
+  // Live Sam API Test state
+  samMethodKey: '',
+  samApiToken: '',
+  samShowToken: false,
+  samWallets: [],
+  samWalletId: '',
+  samProvider: 'syriatel',
+  samCurrencyCode: 'SYP',
+  samProbeRef: '',
+  samProbeAmount: '',
+  fetchingSamWallets: false,
+  runningSamTest: false,
 };
 
 function formatUsd4(val) {
@@ -164,6 +176,24 @@ export function renderAutoDepositTestTab() {
   }
   if ((!uiDraft.simUserId || !users.some((u) => Number(u.id) === Number(uiDraft.simUserId))) && users.length > 0) {
     uiDraft.simUserId = Number(users[0].id);
+  }
+  const autoMethods = methods.filter((m) => String(m.deposit_type || '').toLowerCase() === 'automatic');
+  if (!uiDraft.samMethodKey) {
+    const preferredAuto = autoMethods.find((m) => Number(m.is_active ?? 1) === 1) || autoMethods[0];
+    if (preferredAuto) {
+      uiDraft.samMethodKey = `method:${preferredAuto.id}`;
+      if (!uiDraft.samWalletId && preferredAuto.sam_wallet_id) {
+        uiDraft.samWalletId = String(preferredAuto.sam_wallet_id);
+      }
+      if (preferredAuto.sam_provider) {
+        uiDraft.samProvider = String(preferredAuto.sam_provider).toLowerCase() === 'syriatel' ? 'syriatel' : 'shamcash';
+      }
+      if (preferredAuto.currency_code) {
+        uiDraft.samCurrencyCode = String(preferredAuto.currency_code).toUpperCase();
+      }
+    } else {
+      uiDraft.samMethodKey = 'preset:syriatel';
+    }
   }
 
   const updateBundle = (payload, extras = {}) => {
@@ -531,16 +561,26 @@ export function renderAutoDepositTestTab() {
           setState({});
           try {
             const methodParams = parseMethodSelection(suiteMethodSelect.value);
+            const hasSamCredentials = Boolean(
+              uiDraft.samApiToken.trim() ||
+                uiDraft.samWalletId.trim() ||
+                (methodParams.method_id &&
+                  methods.some((m) => Number(m.id) === Number(methodParams.method_id) && (m.has_sam_token || m.sam_wallet_id)))
+            );
             const res = await apiFetch('/api/admin/auto-deposit-sandbox/run-suite', {
               method: 'POST',
               body: {
                 target_user_id: Number(suiteUserSelect.value || uiDraft.suiteUserId || state.user?.id),
                 ...methodParams,
+                ...(uiDraft.samApiToken.trim() ? { sam_api_token: uiDraft.samApiToken.trim() } : {}),
+                ...(uiDraft.samWalletId.trim() ? { sam_wallet_id: uiDraft.samWalletId.trim() } : {}),
+                ...(hasSamCredentials ? { include_live_sam: true } : {}),
               },
             });
             updateBundle(res, {
               lastReport: res.report,
               selectedRunId: res.report?.run_id || null,
+              ...(res.sam_live_check ? { samLiveReport: res.sam_live_check } : {}),
             });
             showToast(
               res.report?.overall_status === 'passed'
@@ -1085,11 +1125,548 @@ export function renderAutoDepositTestTab() {
         )
   );
 
+  // ==================== 0. LIVE SAM API WALLET TEST CARD ====================
+  const selectedSamMethod = uiDraft.samMethodKey.startsWith('method:')
+    ? methods.find((m) => Number(m.id) === Number(uiDraft.samMethodKey.slice(7)))
+    : null;
+
+  const samMethodSelect = el(
+    'select',
+    {
+      className:
+        'w-full rounded-xl border border-sky-200 dark:border-slate-700 bg-white dark:bg-[#0B0F17] px-3 py-2 text-xs text-slate-900 dark:text-white',
+      onChange: (e) => {
+        uiDraft.samMethodKey = e.target.value;
+        if (uiDraft.samMethodKey.startsWith('method:')) {
+          const pickedM = methods.find((m) => Number(m.id) === Number(uiDraft.samMethodKey.slice(7)));
+          if (pickedM) {
+            uiDraft.samWalletId = String(pickedM.sam_wallet_id || '');
+            uiDraft.samProvider = String(pickedM.sam_provider || '').toLowerCase() === 'syriatel' ? 'syriatel' : 'shamcash';
+            uiDraft.samCurrencyCode = String(pickedM.currency_code || (uiDraft.samProvider === 'syriatel' ? 'SYP' : 'USD')).toUpperCase();
+          }
+        } else if (uiDraft.samMethodKey === 'preset:shamcash') {
+          uiDraft.samProvider = 'shamcash';
+          uiDraft.samCurrencyCode = 'USD';
+        } else {
+          uiDraft.samProvider = 'syriatel';
+          uiDraft.samCurrencyCode = 'SYP';
+        }
+        setState({});
+      },
+    },
+    ...renderMethodOptions()
+  );
+  samMethodSelect.value = uiDraft.samMethodKey;
+
+  const samTokenInput = el('input', {
+    type: uiDraft.samShowToken ? 'text' : 'password',
+    dir: 'ltr',
+    autocomplete: 'off',
+    value: uiDraft.samApiToken,
+    placeholder: selectedSamMethod?.has_sam_token
+      ? isAr
+        ? 'تم حفظ توكن للوسيلة — اتركه فارغاً لاستخدامه أو أدخل توكن آخر'
+        : 'Token saved on method — leave blank or paste override'
+      : isAr
+        ? 'أدخل Sam API Token (مثل sam_live_...)'
+        : 'Enter Sam API Token (e.g. sam_live_...)',
+    className:
+      'flex-1 min-w-0 rounded-xl border border-sky-200 dark:border-slate-700 bg-white dark:bg-[#0B0F17] px-3 py-2 text-xs font-mono-num text-slate-900 dark:text-white placeholder:text-slate-400 dark:placeholder:text-slate-500',
+    onInput: (e) => {
+      uiDraft.samApiToken = e.target.value;
+    },
+  });
+
+  const samWalletsSelect = el(
+    'select',
+    {
+      className:
+        'w-full rounded-xl border border-sky-200 dark:border-slate-700 bg-white dark:bg-[#0B0F17] px-3 py-2 text-xs text-slate-900 dark:text-white',
+      onChange: (e) => {
+        const pickedId = e.target.value;
+        if (!pickedId) return;
+        uiDraft.samWalletId = pickedId;
+        const pickedW = (uiDraft.samWallets || []).find((w) => String(w.identifier || w.id) === String(pickedId));
+        if (pickedW) {
+          const prov = String(pickedW.provider || '').toLowerCase();
+          uiDraft.samProvider = prov.includes('syriatel') ? 'syriatel' : 'shamcash';
+          if (pickedW.currency) uiDraft.samCurrencyCode = String(pickedW.currency).toUpperCase();
+        }
+        setState({});
+      },
+    },
+    el('option', {
+      value: '',
+      text:
+        uiDraft.samWallets.length > 0
+          ? isAr
+            ? '-- اختر محفظة من القائمة --'
+            : '-- Choose a fetched wallet --'
+          : isAr
+            ? 'اضغط «جلب المحافظ» لعرض محافظ Sam API'
+            : 'Click "Fetch Wallets" to load wallets',
+    }),
+    ...uiDraft.samWallets.map((w) => {
+      const val = String(w.identifier || w.id || '');
+      const provText = w.providerDisplayName || w.provider || '';
+      const balText =
+        w.balance !== undefined && w.balance !== null ? ` · ${w.balance} ${w.currency || ''}`.trim() : '';
+      return el('option', {
+        value: val,
+        text: `${provText ? `${provText} — ` : ''}${w.label || val} (${val})${balText}`,
+      });
+    })
+  );
+  if (uiDraft.samWalletId && uiDraft.samWallets.some((w) => String(w.identifier || w.id) === String(uiDraft.samWalletId))) {
+    samWalletsSelect.value = uiDraft.samWalletId;
+  }
+
+  const samWalletIdInput = el('input', {
+    type: 'text',
+    dir: 'ltr',
+    value: uiDraft.samWalletId,
+    placeholder: uiDraft.samProvider === 'syriatel' ? '09XXXXXXXX' : 'sham_wallet_address',
+    className:
+      'w-full rounded-xl border border-sky-200 dark:border-slate-700 bg-white dark:bg-[#0B0F17] px-3 py-2 text-xs font-mono-num text-slate-900 dark:text-white placeholder:text-slate-400 dark:placeholder:text-slate-500',
+    onInput: (e) => {
+      uiDraft.samWalletId = e.target.value;
+    },
+  });
+
+  const samProviderSelect = el(
+    'select',
+    {
+      className:
+        'w-full rounded-xl border border-sky-200 dark:border-slate-700 bg-white dark:bg-[#0B0F17] px-3 py-2 text-xs text-slate-900 dark:text-white',
+      onChange: (e) => {
+        uiDraft.samProvider = e.target.value === 'shamcash' ? 'shamcash' : 'syriatel';
+        if (!uiDraft.samCurrencyCode) {
+          uiDraft.samCurrencyCode = uiDraft.samProvider === 'syriatel' ? 'SYP' : 'USD';
+        }
+      },
+    },
+    el('option', { value: 'syriatel', text: isAr ? 'سيرياتيل كاش (Syriatel Cash)' : 'Syriatel Cash' }),
+    el('option', { value: 'shamcash', text: isAr ? 'شام كاش (ShamCash)' : 'ShamCash' })
+  );
+  samProviderSelect.value = uiDraft.samProvider === 'shamcash' ? 'shamcash' : 'syriatel';
+
+  const samCurrencyInput = el('input', {
+    type: 'text',
+    dir: 'ltr',
+    value: uiDraft.samCurrencyCode,
+    placeholder: 'SYP / USD',
+    className:
+      'w-full rounded-xl border border-sky-200 dark:border-slate-700 bg-white dark:bg-[#0B0F17] px-3 py-2 text-xs font-mono-num text-slate-900 dark:text-white uppercase',
+    onInput: (e) => {
+      uiDraft.samCurrencyCode = e.target.value.toUpperCase();
+    },
+  });
+
+  const samProbeRefInput = el('input', {
+    type: 'text',
+    dir: 'ltr',
+    value: uiDraft.samProbeRef,
+    placeholder: isAr ? 'رقم حوالة للتحقق (اختياري)' : 'Transaction Ref probe (optional)',
+    className:
+      'w-full rounded-xl border border-sky-200 dark:border-slate-700 bg-white dark:bg-[#0B0F17] px-3 py-2 text-xs font-mono-num text-slate-900 dark:text-white placeholder:text-slate-400 dark:placeholder:text-slate-500',
+    onInput: (e) => {
+      uiDraft.samProbeRef = e.target.value;
+    },
+  });
+
+  const samProbeAmountInput = el('input', {
+    type: 'number',
+    step: 'any',
+    dir: 'ltr',
+    value: uiDraft.samProbeAmount,
+    placeholder: isAr ? 'المبلغ المتوقع (اختياري)' : 'Expected amount (optional)',
+    className:
+      'w-full rounded-xl border border-sky-200 dark:border-slate-700 bg-white dark:bg-[#0B0F17] px-3 py-2 text-xs font-mono-num text-slate-900 dark:text-white placeholder:text-slate-400 dark:placeholder:text-slate-500',
+    onInput: (e) => {
+      uiDraft.samProbeAmount = e.target.value;
+    },
+  });
+
+  const renderSamLiveReportCard = (samRes) => {
+    if (!samRes) return null;
+    const balOk = Boolean(samRes.balance_check?.ok);
+    const txOk = Boolean(samRes.transactions_check?.ok);
+    const balances = Array.isArray(samRes.balances) ? samRes.balances : [];
+    const txs = Array.isArray(samRes.transactions) ? samRes.transactions : [];
+    const diagErr = samRes.diagnostic_error || samRes.balance_check?.error || samRes.transactions_check?.error || null;
+    const probe = samRes.verification_probe;
+
+    return el(
+      'div',
+      {
+        className: `rounded-2xl border p-4 space-y-3 ${
+          samRes.ok
+            ? 'border-emerald-200 dark:border-emerald-800 bg-emerald-50/50 dark:bg-emerald-950/20'
+            : 'border-rose-200 dark:border-rose-800 bg-rose-50/50 dark:bg-rose-950/20'
+        }`,
+      },
+      el(
+        'div',
+        { className: 'flex flex-wrap items-center justify-between gap-2' },
+        el(
+          'div',
+          { className: 'flex flex-wrap items-center gap-2' },
+          el('span', {
+            className: `px-2.5 py-0.5 rounded-lg text-[11px] font-extrabold ${
+              samRes.ok ? 'bg-emerald-600 text-white' : 'bg-rose-600 text-white'
+            }`,
+            text: samRes.ok
+              ? isAr
+                ? 'تم الاتصال بـ Sam API بنجاح ✓'
+                : 'Sam API Connected ✓'
+              : isAr
+                ? 'تنبيه / فشل اختبار Sam API ✕'
+                : 'Sam API Check Alert ✕',
+          }),
+          el('span', {
+            dir: 'ltr',
+            className: 'font-mono-num text-xs font-bold text-slate-800 dark:text-slate-100',
+            text: `${samRes.provider || ''} · ${samRes.identifier || '—'}`,
+          })
+        ),
+        samRes.endpoints?.balance
+          ? el('span', {
+              dir: 'ltr',
+              className: 'font-mono-num text-[10px] text-slate-500 dark:text-slate-400',
+              text: samRes.endpoints.balance,
+            })
+          : null
+      ),
+
+      diagErr
+        ? el(
+            'div',
+            { className: 'rounded-xl border border-rose-200 dark:border-rose-800 bg-white dark:bg-[#0B0F17] p-3 space-y-1 text-xs' },
+            el('p', {
+              className: 'font-bold text-rose-700 dark:text-rose-300',
+              text: `${diagErr.status || ''} ${diagErr.code || ''}: ${diagErr.message || samRes.error || ''}`,
+            }),
+            diagErr.upstream_message
+              ? el('p', { dir: 'ltr', className: 'font-mono-num text-[11px] text-rose-600 dark:text-rose-400', text: `Provider: ${diagErr.upstream_message}` })
+              : null
+          )
+        : null,
+
+      balOk
+        ? el(
+            'div',
+            { className: 'space-y-1.5' },
+            el('p', { className: 'text-[11px] font-bold text-slate-700 dark:text-slate-200', text: isAr ? 'أرصدة المحفظة الحقيقية:' : 'Live Wallet Balances:' }),
+            el(
+              'div',
+              { className: 'flex flex-wrap gap-2' },
+              ...(balances.length > 0
+                ? balances
+                : [{ amount: samRes.balance ?? 0, currency: samRes.currency || uiDraft.samCurrencyCode }]
+              ).map((b) =>
+                el('span', {
+                  dir: 'ltr',
+                  className:
+                    'rounded-lg border border-sky-200 dark:border-sky-800 bg-white dark:bg-[#0B0F17] px-2.5 py-1 font-mono-num text-xs font-extrabold text-[#0284C7] dark:text-[#38BDF8]',
+                  text: `${b.amount ?? 0} ${b.currency || ''}${b.label ? ` (${b.label})` : ''}`.trim(),
+                })
+              )
+            )
+          )
+        : null,
+
+      txOk
+        ? el(
+            'div',
+            { className: 'space-y-1.5' },
+            el('p', {
+              className: 'text-[11px] font-bold text-slate-700 dark:text-slate-200',
+              text: isAr ? `آخر الحوالات الواردة من Sam API (${txs.length}):` : `Recent Sam API Incoming Transfers (${txs.length}):`,
+            }),
+            txs.length > 0
+              ? el(
+                  'div',
+                  { className: 'overflow-x-auto rounded-xl border border-sky-200 dark:border-slate-800 bg-white dark:bg-[#0B0F17]' },
+                  el(
+                    'table',
+                    { className: 'w-full text-[11px] text-start' },
+                    el(
+                      'thead',
+                      { className: 'bg-sky-50/80 dark:bg-[#111827] text-slate-600 dark:text-slate-300' },
+                      el(
+                        'tr',
+                        {},
+                        el('th', { className: 'px-2.5 py-1.5 font-semibold', text: isAr ? 'رقم العملية' : 'Tx ID' }),
+                        el('th', { className: 'px-2.5 py-1.5 font-semibold', text: isAr ? 'المبلغ' : 'Amount' }),
+                        el('th', { className: 'px-2.5 py-1.5 font-semibold', text: isAr ? 'المرسل' : 'Counterparty' }),
+                        el('th', { className: 'px-2.5 py-1.5 font-semibold', text: isAr ? 'التاريخ' : 'Date' })
+                      )
+                    ),
+                    el(
+                      'tbody',
+                      { className: 'divide-y divide-sky-100 dark:divide-slate-800' },
+                      ...txs.map((tx) =>
+                        el(
+                          'tr',
+                          {},
+                          el('td', { dir: 'ltr', className: 'px-2.5 py-1.5 font-mono-num font-bold text-slate-900 dark:text-white', text: tx.id || '—' }),
+                          el('td', { dir: 'ltr', className: 'px-2.5 py-1.5 font-mono-num font-bold text-emerald-700 dark:text-emerald-400', text: `${tx.amount ?? 0} ${tx.currency || ''}`.trim() }),
+                          el('td', { className: 'px-2.5 py-1.5 text-slate-600 dark:text-slate-300', text: tx.counterparty || '—' }),
+                          el('td', { dir: 'ltr', className: 'px-2.5 py-1.5 font-mono-num text-slate-500 dark:text-slate-400', text: tx.occurredAt || '—' })
+                        )
+                      )
+                    )
+                  )
+                )
+              : el('p', {
+                  className: 'text-[11px] text-slate-500 dark:text-slate-400',
+                  text: isAr ? 'اتصال الحوالات الواردة سليم — لا توجد حوالات واردة مسجلة حالياً.' : 'Incoming feed OK — 0 recent transfers.',
+                })
+          )
+        : null,
+
+      probe && probe.tested
+        ? el(
+            'div',
+            {
+              className: `rounded-xl border p-3 text-xs space-y-1 ${
+                probe.matched
+                  ? 'border-emerald-300 dark:border-emerald-700 bg-emerald-50 dark:bg-emerald-950/40 text-emerald-900 dark:text-emerald-200'
+                  : 'border-amber-300 dark:border-amber-700 bg-amber-50 dark:bg-amber-950/40 text-amber-900 dark:text-amber-200'
+              }`,
+            },
+            el('p', {
+              className: 'font-bold',
+              text: `${probe.matched ? '✓' : '⚠'} ${probe.reasonCode}: ${probe.reasonText}`,
+            }),
+            probe.commissionPreview
+              ? el('p', {
+                  className: 'font-mono-num text-[11px]',
+                  text: `Gross: ${probe.commissionPreview.grossAmountUsd} · Fee: ${probe.commissionPreview.feeAmountUsd} · Net: ${probe.commissionPreview.netAmountUsd}`,
+                })
+              : null
+          )
+        : null
+    );
+  };
+
+  const liveSamCard = el(
+    'div',
+    { className: 'rounded-2xl border-2 border-sky-200 dark:border-sky-800/70 bg-white dark:bg-[#111827] p-5 shadow-sm space-y-4' },
+    el(
+      'div',
+      { className: 'flex flex-wrap items-center justify-between gap-3 border-b border-sky-100 dark:border-slate-800 pb-3' },
+      el(
+        'div',
+        { className: 'space-y-0.5' },
+        el('h2', {
+          className: 'text-sm font-extrabold text-slate-900 dark:text-white',
+          text: isAr
+            ? 'اختبار الإيداع التلقائي المباشر عبر مزود Sam API (بالتوكن والمحفظة المختارة)'
+            : 'Live Sam API Auto-Deposit Test (Using Admin Token & Selected Wallet)',
+        }),
+        el('p', {
+          className: 'text-xs text-slate-500 dark:text-slate-400',
+          text: isAr
+            ? 'يتصل فعلياً بمزود Sam API باستخدام التوكن والمحفظة المختارة (مثل سيريتل كاش أو شام كاش) لفحص الرصيد والحوالات الواردة ومطابقة المرجع.'
+            : 'Directly connects to Sam API using your API token and chosen wallet to inspect live balances, incoming transfers, and reference verification.',
+        })
+      ),
+      selectedSamMethod?.has_sam_token
+        ? el('span', {
+            className:
+              'rounded-lg bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-800 px-2.5 py-1 text-[11px] font-bold text-emerald-700 dark:text-emerald-300',
+            text: isAr ? 'التوكن محفوظ في الوسيلة ✓' : 'Method Token Saved ✓',
+          })
+        : null
+    ),
+
+    el(
+      'div',
+      { className: 'grid grid-cols-1 md:grid-cols-2 gap-3' },
+      el(
+        'div',
+        { className: 'space-y-1' },
+        el('label', { className: 'block text-xs font-semibold text-slate-700 dark:text-slate-300', text: isAr ? 'الوسيلة المرتبطة (أو قالب افتراضي)' : 'Deposit Method / Preset' }),
+        samMethodSelect
+      ),
+      el(
+        'div',
+        { className: 'space-y-1' },
+        el('label', { className: 'block text-xs font-semibold text-slate-700 dark:text-slate-300', text: isAr ? 'توكن Sam API (API Token)' : 'Sam API Token' }),
+        el(
+          'div',
+          { className: 'flex items-center gap-1.5' },
+          samTokenInput,
+          el('button', {
+            type: 'button',
+            className:
+              'px-2.5 py-2 rounded-xl border border-sky-200 dark:border-slate-700 bg-sky-50 dark:bg-[#0B0F17] text-[11px] font-semibold text-slate-700 dark:text-slate-200 hover:bg-sky-100 cursor-pointer whitespace-nowrap',
+            text: uiDraft.samShowToken ? (isAr ? 'إخفاء' : 'Hide') : (isAr ? 'إظهار' : 'Show'),
+            onClick: () => {
+              uiDraft.samShowToken = !uiDraft.samShowToken;
+              setState({});
+            },
+          }),
+          el('button', {
+            type: 'button',
+            disabled: uiDraft.fetchingSamWallets,
+            className:
+              'px-3 py-2 rounded-xl bg-[#0284C7] hover:bg-[#0EA5E9] text-white text-[11px] font-bold cursor-pointer whitespace-nowrap disabled:opacity-60 transition-colors',
+            text: uiDraft.fetchingSamWallets ? (isAr ? 'جلب...' : 'Fetching...') : (isAr ? 'جلب المحافظ' : 'Fetch Wallets'),
+            onClick: async () => {
+              uiDraft.fetchingSamWallets = true;
+              setState({});
+              try {
+                const methodParams = parseMethodSelection(uiDraft.samMethodKey);
+                const res = await apiFetch('/api/admin/deposit-methods/sam-wallets', {
+                  method: 'POST',
+                  body: {
+                    sam_api_token: samTokenInput.value.trim(),
+                    method_id: methodParams.method_id || 0,
+                  },
+                });
+                uiDraft.samWallets = Array.isArray(res?.wallets) ? res.wallets : [];
+                if (uiDraft.samWallets.length > 0 && !uiDraft.samWalletId.trim()) {
+                  const first = uiDraft.samWallets[0];
+                  uiDraft.samWalletId = String(first.identifier || first.id || '');
+                  uiDraft.samProvider = String(first.provider || '').toLowerCase().includes('syriatel') ? 'syriatel' : 'shamcash';
+                  if (first.currency) uiDraft.samCurrencyCode = String(first.currency).toUpperCase();
+                }
+                showToast(
+                  uiDraft.samWallets.length > 0
+                    ? isAr
+                      ? `تم جلب ${uiDraft.samWallets.length} محفظة من Sam API`
+                      : `Loaded ${uiDraft.samWallets.length} wallets`
+                    : isAr
+                      ? 'لم يتم العثور على محافظ في هذا الحساب'
+                      : 'No wallets returned',
+                  uiDraft.samWallets.length > 0 ? 'success' : 'error'
+                );
+              } catch (err) {
+                showToast(err.message, 'error');
+              } finally {
+                uiDraft.fetchingSamWallets = false;
+                setState({});
+              }
+            },
+          })
+        )
+      ),
+      el(
+        'div',
+        { className: 'space-y-1' },
+        el('label', { className: 'block text-xs font-semibold text-slate-700 dark:text-slate-300', text: isAr ? 'اختيار المحفظة من Sam API' : 'Select Sam Wallet' }),
+        samWalletsSelect
+      ),
+      el(
+        'div',
+        { className: 'grid grid-cols-1 sm:grid-cols-3 gap-2' },
+        el(
+          'div',
+          { className: 'space-y-1 sm:col-span-1' },
+          el('label', { className: 'block text-xs font-semibold text-slate-700 dark:text-slate-300', text: isAr ? 'المزوّد' : 'Provider' }),
+          samProviderSelect
+        ),
+        el(
+          'div',
+          { className: 'space-y-1 sm:col-span-1' },
+          el('label', { className: 'block text-xs font-semibold text-slate-700 dark:text-slate-300', text: isAr ? 'معرّف المحفظة' : 'Wallet ID' }),
+          samWalletIdInput
+        ),
+        el(
+          'div',
+          { className: 'space-y-1 sm:col-span-1' },
+          el('label', { className: 'block text-xs font-semibold text-slate-700 dark:text-slate-300', text: isAr ? 'العملة' : 'Currency' }),
+          samCurrencyInput
+        )
+      ),
+      el(
+        'div',
+        { className: 'space-y-1' },
+        el('label', { className: 'block text-xs font-semibold text-slate-700 dark:text-slate-300', text: isAr ? 'رقم حوالة لفحص المطابقة (اختياري)' : 'Reference Probe (Optional)' }),
+        samProbeRefInput
+      ),
+      el(
+        'div',
+        { className: 'space-y-1' },
+        el('label', { className: 'block text-xs font-semibold text-slate-700 dark:text-slate-300', text: isAr ? 'المبلغ المتوقع (اختياري)' : 'Expected Amount (Optional)' }),
+        samProbeAmountInput
+      )
+    ),
+
+    el(
+      'div',
+      { className: 'flex flex-wrap items-center gap-2' },
+      el('button', {
+        type: 'button',
+        disabled: uiDraft.runningSamTest,
+        className:
+          'px-5 py-2.5 rounded-xl bg-gradient-to-r from-[#0284C7] to-[#0EA5E9] hover:opacity-95 text-white text-xs font-bold cursor-pointer whitespace-nowrap shadow-sm disabled:opacity-60 transition-opacity',
+        text: uiDraft.runningSamTest
+          ? isAr
+            ? 'جاري فحص مزود Sam API...'
+            : 'Testing Sam API Wallet...'
+          : isAr
+            ? 'تشغيل اختبار Sam API بالمحفظة المختارة'
+            : 'Run Live Sam API Wallet Test',
+        onClick: async () => {
+          uiDraft.runningSamTest = true;
+          setState({});
+          try {
+            const methodParams = parseMethodSelection(uiDraft.samMethodKey);
+            const res = await apiFetch('/api/admin/auto-deposit-sandbox/sam-test', {
+              method: 'POST',
+              body: {
+                ...methodParams,
+                sam_api_token: samTokenInput.value.trim(),
+                sam_wallet_id: samWalletIdInput.value.trim(),
+                sam_provider: samProviderSelect.value,
+                currency_code: samCurrencyInput.value.trim() || 'SYP',
+                transactionRef: samProbeRefInput.value.trim() || undefined,
+                amount: samProbeAmountInput.value.trim() || undefined,
+              },
+            });
+            updateBundle({}, { samLiveReport: res });
+            showToast(
+              res?.ok
+                ? isAr
+                  ? `نجح الاتصال بمحفظة ${res.provider} (${res.identifier}) — الرصيد: ${res.balance ?? 0} ${res.currency || ''}`
+                  : `Sam API OK (${res.provider} · ${res.balance ?? 0} ${res.currency || ''})`
+                : res?.diagnostic_error?.message || res?.error || (isAr ? 'تنبيه من Sam API' : 'Sam API diagnostic alert'),
+              res?.ok ? 'success' : 'error'
+            );
+          } catch (err) {
+            const payload = err?.data || {
+              ok: false,
+              provider: samProviderSelect.value,
+              identifier: samWalletIdInput.value.trim(),
+              error: err.message,
+              diagnostic_error: {
+                status: err?.status || 400,
+                code: err?.code || 'SAM_TEST_ERROR',
+                message: err.message,
+              },
+            };
+            updateBundle({}, { samLiveReport: payload });
+            showToast(err.message, 'error');
+          } finally {
+            uiDraft.runningSamTest = false;
+            setState({});
+          }
+        },
+      })
+    ),
+
+    renderSamLiveReportCard(bundle.samLiveReport)
+  );
+
   return el(
     'div',
     { className: 'space-y-5' },
     warningBanner,
     kpiSection,
+    liveSamCard,
     suiteRunnerCard,
     customSimCard,
     reportCard,

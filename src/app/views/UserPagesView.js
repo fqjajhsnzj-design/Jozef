@@ -1,5 +1,5 @@
 import { el, isSafeHref, isSafeImagePreviewUrl } from '../dom.js';
-import { formatMoney, formatUsdPrecise, getCurrencyMeta, getOrderDurationInfo, parseDecimal, roundDecimal, t } from '../i18n.js';
+import { formatMoney, formatOrderTimestamp, formatUsdPrecise, getCurrencyMeta, getOrderDurationInfo, parseDecimal, roundDecimal, t } from '../i18n.js';
 import { compressImageToWebp } from '../imageUtils.js';
 import { svgIcon } from '../icons.js';
 import {
@@ -1156,10 +1156,14 @@ export function renderOrdersView() {
                       })
                     : null,
                   el('span', { text: '·' }),
-                  el('span', { className: 'font-mono-num', text: ord.created_at }),
-                  ord.status === 'completed'
+                  el('span', { dir: 'ltr', className: 'font-mono-num', text: formatOrderTimestamp(ord.created_at) }),
+                  ord.status === 'completed' || ord.status === 'rejected'
                     ? el('span', {
-                        className: 'text-[11px] font-semibold text-emerald-600 dark:text-emerald-400',
+                        className: `text-[11px] font-semibold ${
+                          ord.status === 'rejected'
+                            ? 'text-rose-600 dark:text-rose-400'
+                            : 'text-emerald-600 dark:text-emerald-400'
+                        }`,
                         text: `· ${dur.shortText}`,
                       })
                     : null
@@ -1302,44 +1306,54 @@ export function renderOrderDetailsView() {
               })
             : null,
           ord.provider_id && (ord.status === 'pending' || ord.status === 'processing')
-            ? el(
-                'button',
-                {
-                  type: 'button',
-                  className:
-                    'inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-[#0284C7] hover:bg-[#0EA5E9] text-white text-[11px] font-semibold transition-colors cursor-pointer',
-                  onClick: async () => {
-                    try {
-                      const res = await apiFetch(`/api/orders/${ord.id}/check-provider`, { method: 'POST' });
-                      const updated = res?.order || ord;
-                      const nextOrders = (state.orders || []).map((item) =>
-                        Number(item.id) === Number(ord.id) ? updated : item
-                      );
-                      setState({
-                        selectedOrder: updated,
-                        orders: nextOrders,
-                        ...(res?.user ? { user: res.user } : {}),
-                      });
-                      if (res?.sync_outcome && !res.sync_outcome.ok && res.sync_outcome.error) {
-                        showToast(res.sync_outcome.error, 'error');
-                      } else {
-                        showToast(
-                          lang === 'ar'
-                            ? updated.status === 'rejected'
-                              ? 'تعذر تنفيذ الطلب لدى المزود وتم استرجاع الرصيد إلى محفظتك تلقائياً'
-                              : 'تم تحديث حالة الطلب من المزود'
-                            : 'Order status refreshed',
-                          updated.status === 'rejected' ? 'error' : 'success'
+            ? (() => {
+                let isRefreshingOrderStatus = false;
+                const refreshBtn = el(
+                  'button',
+                  {
+                    type: 'button',
+                    className:
+                      'inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-[#0284C7] hover:bg-[#0EA5E9] disabled:opacity-60 disabled:cursor-not-allowed text-white text-[11px] font-semibold transition-colors cursor-pointer',
+                    onClick: async () => {
+                      if (isRefreshingOrderStatus) return;
+                      isRefreshingOrderStatus = true;
+                      refreshBtn.disabled = true;
+                      try {
+                        const res = await apiFetch(`/api/orders/${ord.id}/check-provider`, { method: 'POST' });
+                        const updated = res?.order || ord;
+                        const nextOrders = (state.orders || []).map((item) =>
+                          Number(item.id) === Number(ord.id) ? updated : item
                         );
+                        setState({
+                          selectedOrder: updated,
+                          orders: nextOrders,
+                          ...(res?.user ? { user: res.user } : {}),
+                        });
+                        if (res?.sync_outcome && !res.sync_outcome.ok && res.sync_outcome.error) {
+                          showToast(res.sync_outcome.error, 'error');
+                        } else {
+                          showToast(
+                            lang === 'ar'
+                              ? updated.status === 'rejected'
+                                ? 'تعذر تنفيذ الطلب لدى المزود وتم استرجاع الرصيد إلى محفظتك تلقائياً'
+                                : 'تم تحديث حالة الطلب من المزود'
+                              : 'Order status refreshed',
+                            updated.status === 'rejected' ? 'error' : 'success'
+                          );
+                        }
+                      } catch (err) {
+                        showToast(err.message, 'error');
+                      } finally {
+                        isRefreshingOrderStatus = false;
+                        if (refreshBtn.isConnected) refreshBtn.disabled = false;
                       }
-                    } catch (err) {
-                      showToast(err.message, 'error');
-                    }
+                    },
                   },
-                },
-                svgIcon('refresh', 'w-3.5 h-3.5'),
-                el('span', { text: lang === 'ar' ? 'تحديث الحالة' : 'Refresh Status' })
-              )
+                  svgIcon('refresh', 'w-3.5 h-3.5'),
+                  el('span', { text: lang === 'ar' ? 'تحديث الحالة' : 'Refresh Status' })
+                );
+                return refreshBtn;
+              })()
             : null
         ),
         el(
@@ -1413,8 +1427,9 @@ export function renderOrderDetailsView() {
             text: t(lang, 'dateLabel'),
           }),
           el('p', {
-            className: 'font-mono-num font-semibold text-slate-700 dark:text-slate-200 mt-0.5',
-            text: ord.created_at,
+            dir: 'ltr',
+            className: 'font-mono-num font-semibold text-slate-700 dark:text-slate-200 mt-0.5 text-start',
+            text: formatOrderTimestamp(ord.created_at),
           })
         ),
         ord.completed_at
@@ -1423,11 +1438,23 @@ export function renderOrderDetailsView() {
               {},
               el('p', {
                 className: 'text-xs text-slate-500 dark:text-slate-400',
-                text: lang === 'ar' ? 'وقت الاكتمال' : 'Completed At',
+                text:
+                  ord.status === 'rejected'
+                    ? lang === 'ar'
+                      ? 'وقت الرفض / الانتهاء'
+                      : 'Rejected At'
+                    : lang === 'ar'
+                      ? 'وقت الاكتمال'
+                      : 'Completed At',
               }),
               el('p', {
-                className: 'font-mono-num font-semibold text-emerald-600 dark:text-emerald-400 mt-0.5',
-                text: ord.completed_at,
+                dir: 'ltr',
+                className: `font-mono-num font-semibold mt-0.5 text-start ${
+                  ord.status === 'rejected'
+                    ? 'text-rose-600 dark:text-rose-400'
+                    : 'text-emerald-600 dark:text-emerald-400'
+                }`,
+                text: formatOrderTimestamp(ord.completed_at),
               })
             )
           : null
