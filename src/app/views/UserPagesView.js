@@ -1624,7 +1624,96 @@ export function renderOrderDetailsView() {
                   text: ord.api_order_id,
                 })
               )
-            : null
+            : null,
+          (() => {
+            const rawRespStr = String(ord.provider_raw_response || '').trim();
+            const replayApiStr = String(ord.replay_api || '').trim();
+            if (!rawRespStr && !replayApiStr) return null;
+            let formattedRaw = rawRespStr;
+            if (rawRespStr) {
+              try {
+                formattedRaw = JSON.stringify(JSON.parse(rawRespStr), null, 2);
+              } catch {
+                formattedRaw = rawRespStr;
+              }
+            }
+            const fullCopyPayload = [replayApiStr ? `replay_api:\n${replayApiStr}` : '', formattedRaw]
+              .filter(Boolean)
+              .join('\n\n---\n\n');
+            return el(
+              'details',
+              {
+                className:
+                  'sm:col-span-2 rounded-xl border border-sky-200/80 dark:border-slate-700 bg-white/80 dark:bg-[#0B0F17] p-3',
+              },
+              el(
+                'summary',
+                {
+                  className:
+                    'cursor-pointer text-xs font-bold text-[#0284C7] dark:text-[#38BDF8] select-none flex items-center justify-between gap-2',
+                },
+                el('span', { text: t(lang, 'fullResponseTitle') }),
+                el('span', {
+                  className: 'text-[10px] font-mono-num opacity-75',
+                  text: lang === 'ar' ? 'اضغط للعرض الكامل' : 'Expand',
+                })
+              ),
+              el(
+                'div',
+                { className: 'mt-2.5 space-y-2.5' },
+                el(
+                  'div',
+                  { className: 'flex justify-end' },
+                  el(
+                    'button',
+                    {
+                      type: 'button',
+                      className:
+                        'inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-[#0284C7] hover:bg-[#0EA5E9] text-white text-[11px] font-semibold cursor-pointer',
+                      onClick: async () => {
+                        await navigator.clipboard.writeText(fullCopyPayload);
+                        showToast(t(lang, 'copied'), 'success');
+                      },
+                    },
+                    svgIcon('copy', 'w-3 h-3'),
+                    el('span', { text: t(lang, 'copyFullResponse') })
+                  )
+                ),
+                replayApiStr
+                  ? el(
+                      'div',
+                      { className: 'space-y-1' },
+                      el('p', {
+                        className: 'text-[10px] font-bold text-slate-500 dark:text-slate-400',
+                        text: 'replay_api',
+                      }),
+                      el('pre', {
+                        dir: 'ltr',
+                        className:
+                          'max-h-56 overflow-auto rounded-lg border border-emerald-200 dark:border-emerald-900 bg-emerald-50/40 dark:bg-[#111827] p-2.5 font-mono-num text-[11px] font-semibold text-emerald-700 dark:text-emerald-300 whitespace-pre-wrap break-words',
+                        text: replayApiStr,
+                      })
+                    )
+                  : null,
+                formattedRaw
+                  ? el(
+                      'div',
+                      { className: 'space-y-1' },
+                      el('p', {
+                        className: 'text-[10px] font-bold text-slate-500 dark:text-slate-400',
+                        text: lang === 'ar' ? 'الاستجابة الكاملة (Raw Response)' : 'Full Raw Response',
+                      }),
+                      el('pre', {
+                        dir: 'ltr',
+                        className:
+                          'max-h-72 overflow-auto rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-[#111827] p-2.5 font-mono-num text-[11px] text-slate-800 dark:text-slate-200 whitespace-pre-wrap break-words',
+                        text: formattedRaw,
+                      })
+                    )
+                  : null
+              )
+            );
+          })()
         )
       );
     })(),
@@ -4603,22 +4692,32 @@ createOrder();`;
         className:
           'rounded-2xl border border-sky-200 dark:border-slate-800 bg-white dark:bg-[#111827] px-5 py-4 text-center space-y-1.5 shadow-sm',
       },
-      el('p', {
-        className: 'text-xs sm:text-sm font-semibold text-slate-900 dark:text-white',
-        text: 'جميع الحقوق محفوظة | تم التطوير بواسطه Extra_Tec',
-      }),
       el(
         'p',
-        { className: 'text-xs sm:text-sm text-slate-600 dark:text-slate-300 flex items-center justify-center gap-1.5 flex-wrap' },
-        el('span', { text: 'للاستفسارات التقنية:' }),
+        { className: 'text-xs sm:text-sm font-semibold text-slate-900 dark:text-white flex items-center justify-center gap-1.5 flex-wrap' },
+        el('span', { text: 'جميع الحقوق محفوظة | تم التطوير بواسطة' }),
         el('a', {
-          href: 'https://t.me/Extra1_Technology',
+          href: 'https://t.me/Extra_tec',
           target: '_blank',
           rel: 'noopener noreferrer',
           dir: 'ltr',
           className:
             'font-mono-num font-bold text-[#0284C7] dark:text-[#38BDF8] hover:text-[#0EA5E9] dark:hover:text-white underline-offset-4 hover:underline transition-colors',
-          text: '@Extra1_Technology',
+          text: '@Extra_tec',
+        })
+      ),
+      el(
+        'p',
+        { className: 'text-xs sm:text-sm text-slate-600 dark:text-slate-300 flex items-center justify-center gap-1.5 flex-wrap' },
+        el('span', { text: 'للاستفسارات التقنية:' }),
+        el('a', {
+          href: 'https://t.me/Extra_tec',
+          target: '_blank',
+          rel: 'noopener noreferrer',
+          dir: 'ltr',
+          className:
+            'font-mono-num font-bold text-[#0284C7] dark:text-[#38BDF8] hover:text-[#0EA5E9] dark:hover:text-white underline-offset-4 hover:underline transition-colors',
+          text: '@Extra_tec',
         })
       )
     )

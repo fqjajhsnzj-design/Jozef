@@ -67,6 +67,7 @@ CREATE TABLE IF NOT EXISTS sliders (
   subtitle_ar TEXT NOT NULL DEFAULT '',
   subtitle_en TEXT NOT NULL DEFAULT '',
   image_url TEXT NOT NULL,
+  image_position TEXT NOT NULL DEFAULT 'center',
   link_url TEXT NOT NULL DEFAULT '#categories',
   sort_order INTEGER NOT NULL DEFAULT 0,
   is_active INTEGER NOT NULL DEFAULT 1,

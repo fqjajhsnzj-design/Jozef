@@ -30,6 +30,7 @@ const sliderAddDraft = {
   title_ar: '',
   subtitle_ar: '',
   image_url: '/src/assets/images/slider_gaming_vault_1795202031827.jpg',
+  image_position: 'center',
   link_url: '#category:games',
   pendingImage: null,
   statsAr: '',
@@ -893,6 +894,32 @@ export function renderSlidersExtendedTab() {
     },
   });
 
+  const posOptions = [
+    { value: 'center', labelAr: 'تموضع الصورة: وسط (Center)', labelEn: 'Position: Center' },
+    { value: 'top', labelAr: 'تموضع الصورة: أعلى (Top)', labelEn: 'Position: Top' },
+    { value: 'bottom', labelAr: 'تموضع الصورة: أسفل (Bottom)', labelEn: 'Position: Bottom' },
+    { value: '50% 25%', labelAr: 'تموضع الصورة: أعلى الوسط (25%)', labelEn: 'Position: Upper Center (25%)' },
+    { value: '50% 75%', labelAr: 'تموضع الصورة: أسفل الوسط (75%)', labelEn: 'Position: Lower Center (75%)' },
+  ];
+
+  const sPosSel = el(
+    'select',
+    {
+      className:
+        'rounded-xl border border-sky-200 dark:border-slate-700 bg-white dark:bg-[#0B0F17] px-3 py-2 text-xs text-slate-900 dark:text-white',
+      onChange: (e) => {
+        sliderAddDraft.image_position = e.target.value;
+      },
+    },
+    ...posOptions.map((o) =>
+      el('option', {
+        value: o.value,
+        text: isAr ? o.labelAr : o.labelEn,
+        selected: (sliderAddDraft.image_position || 'center') === o.value,
+      })
+    )
+  );
+
   const publishBtn = el('button', {
     type: 'submit',
     className: 'px-4 py-2 rounded-xl bg-[#0284C7] hover:bg-[#0EA5E9] text-white text-xs font-semibold cursor-pointer transition-colors',
@@ -932,6 +959,7 @@ export function renderSlidersExtendedTab() {
                 title_ar: sTitleAr.value.trim(),
                 subtitle_ar: sSubtitle.value.trim(),
                 image_url: finalUrl,
+                image_position: sPosSel.value || 'center',
                 link_url: sLink.value.trim(),
                 sort_order: sliders.length + 1,
               },
@@ -939,6 +967,7 @@ export function renderSlidersExtendedTab() {
             sliderAddDraft.title_ar = '';
             sliderAddDraft.subtitle_ar = '';
             sliderAddDraft.image_url = '';
+            sliderAddDraft.image_position = 'center';
             sliderAddDraft.link_url = '';
             sliderAddDraft.statsAr = '';
             sliderAddDraft.statsEn = '';
@@ -984,7 +1013,7 @@ export function renderSlidersExtendedTab() {
           sUploadStats,
           sPreviewWrap
         ),
-        sLink
+        el('div', { className: 'grid grid-cols-1 gap-2' }, sLink, sPosSel)
       ),
       publishBtn
     ),
@@ -1000,7 +1029,8 @@ export function renderSlidersExtendedTab() {
           alt: s.title_ar,
           loading: 'lazy',
           decoding: 'async',
-          className: 'w-full aspect-[16/9] object-contain bg-[#0B0F17]',
+          style: { objectPosition: s.image_position || 'center' },
+          className: 'w-full aspect-[16/9] object-cover bg-[#0B0F17]',
         });
         const titleIn = el('input', {
           type: 'text',
@@ -1057,8 +1087,25 @@ export function renderSlidersExtendedTab() {
           dir: 'ltr',
           value: s.link_url || '',
           className:
-            'w-full rounded-lg border border-sky-200 dark:border-slate-700 bg-white dark:bg-[#0B0F17] px-2.5 py-1.5 text-xs font-mono-num text-slate-900 dark:text-white',
+            'flex-1 rounded-lg border border-sky-200 dark:border-slate-700 bg-white dark:bg-[#0B0F17] px-2.5 py-1.5 text-xs font-mono-num text-slate-900 dark:text-white',
         });
+        const rowPosSel = el(
+          'select',
+          {
+            className:
+              'rounded-lg border border-sky-200 dark:border-slate-700 bg-white dark:bg-[#0B0F17] px-2.5 py-1.5 text-xs text-slate-900 dark:text-white',
+            onChange: (e) => {
+              rowPreviewImg.style.objectPosition = e.target.value || 'center';
+            },
+          },
+          ...posOptions.map((o) =>
+            el('option', {
+              value: o.value,
+              text: isAr ? o.labelAr : o.labelEn,
+              selected: (s.image_position || 'center') === o.value,
+            })
+          )
+        );
         const orderIn = el('input', {
           type: 'number',
           value: s.sort_order ?? 1,
@@ -1095,7 +1142,8 @@ export function renderSlidersExtendedTab() {
               })
             ),
             rowStats,
-            el('div', { className: 'flex items-center gap-2' }, linkIn, orderIn),
+            el('div', { className: 'flex flex-wrap items-center gap-2' }, linkIn, orderIn),
+            rowPosSel,
             el(
               'div',
               { className: 'flex flex-wrap items-center justify-between gap-2 pt-1' },
@@ -1142,6 +1190,7 @@ export function renderSlidersExtendedTab() {
                         body: {
                           title_ar: titleIn.value.trim(),
                           image_url: finalRowUrl,
+                          image_position: rowPosSel.value || 'center',
                           link_url: linkIn.value.trim(),
                           sort_order: Number(orderIn.value || 1),
                         },

@@ -39,6 +39,36 @@ function isLikelyImageUrl(val) {
   );
 }
 
+async function runQuickAutoDepositTest(isAr, preset = 'syriatel') {
+  try {
+    const res = await apiFetch('/api/admin/auto-deposit-sandbox/run-suite', {
+      method: 'POST',
+      body: { provider_preset: preset },
+    });
+    const fresh = await apiFetch('/api/admin/auto-deposit-sandbox', { silent: true }).catch(() => null);
+    setState({
+      adminTab: 'auto-deposit-test',
+      adminAutoDepositSandbox: {
+        ...state.adminAutoDepositSandbox,
+        ...(fresh || {}),
+        config: res?.config || fresh?.config || state.adminAutoDepositSandbox?.config,
+        stats: res?.stats || fresh?.stats || state.adminAutoDepositSandbox?.stats,
+        lastReport: res?.report || null,
+        selectedRunId: res?.run_id || null,
+      },
+    });
+    showToast(
+      isAr
+        ? 'تم تشغيل اختبار الإيداع التلقائي وعرض تفاصيل العمولة والمبلغ والرصيد التجريبي'
+        : 'Auto-Deposit test completed with commission, amount & sandbox details',
+      res?.report?.passed ? 'success' : 'error'
+    );
+  } catch (err) {
+    setState({ adminTab: 'auto-deposit-test' });
+    showToast(err.message, 'error');
+  }
+}
+
 export function renderPaymentMethodsTab() {
   const { lang, adminPaymentMethods, adminCurrencies, adminVipTiers } = state;
   const isAr = lang === 'ar';
@@ -1079,14 +1109,22 @@ export function renderPaymentMethodsTab() {
         )
       ),
       el(
-        'button',
-        {
+        'div',
+        { className: 'flex flex-wrap items-center gap-2 shrink-0' },
+        el('button', {
+          type: 'button',
+          className:
+            'px-4 py-2 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 text-xs font-extrabold cursor-pointer whitespace-nowrap transition-colors shadow-xs',
+          text: isAr ? 'اختبار الإيداع التلقائي (سيريتل كاش)' : 'Auto-Deposit Test (Syriatel Cash)',
+          onClick: () => runQuickAutoDepositTest(isAr, 'syriatel'),
+        }),
+        el('button', {
           type: 'button',
           className:
             'px-4 py-2 rounded-xl bg-[#0284C7] hover:bg-[#0EA5E9] text-white text-xs font-bold cursor-pointer whitespace-nowrap transition-colors shadow-xs',
-          text: isAr ? 'فتح أداة الاختبار والمحاكاة' : 'Open Sandbox & Test Suite',
+          text: isAr ? 'اختبار الإيداع التلقائي' : 'Auto-Deposit Sandbox',
           onClick: () => setState({ adminTab: 'auto-deposit-test' }),
-        }
+        })
       )
     ),
 
@@ -2107,6 +2145,45 @@ export function renderRechargesExtendedTab() {
   return el(
     'div',
     { className: 'space-y-4' },
+    el(
+      'div',
+      {
+        className:
+          'rounded-2xl border border-amber-300 dark:border-amber-700/70 bg-gradient-to-r from-amber-50/90 to-sky-50/70 dark:from-amber-950/30 dark:to-[#111827] p-4 flex flex-wrap items-center justify-between gap-3 shadow-sm',
+      },
+      el(
+        'div',
+        { className: 'space-y-0.5' },
+        el('p', {
+          className: 'text-xs font-extrabold text-slate-900 dark:text-white',
+          text: isAr ? 'اختبار الإيداع التلقائي (سيريتل كاش / شام كاش)' : 'Auto-Deposit Verification Test',
+        }),
+        el('p', {
+          className: 'text-[11px] text-slate-600 dark:text-slate-300',
+          text: isAr
+            ? 'تشغيل اختبار محاكاة فوري مع عرض العمولة، المبلغ، منع التكرار، والرصيد التجريبي بدون تحويل أموال حقيقية.'
+            : 'Run an instant sandbox test showing fee, amount, duplicate lock, and isolated sandbox balance.',
+        })
+      ),
+      el(
+        'div',
+        { className: 'flex flex-wrap items-center gap-2 shrink-0' },
+        el('button', {
+          type: 'button',
+          className:
+            'px-4 py-2 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 text-xs font-extrabold cursor-pointer whitespace-nowrap shadow-xs transition-colors',
+          text: isAr ? 'اختبار الإيداع التلقائي' : 'Auto-Deposit Test',
+          onClick: () => runQuickAutoDepositTest(isAr, 'syriatel'),
+        }),
+        el('button', {
+          type: 'button',
+          className:
+            'px-3.5 py-2 rounded-xl border border-sky-200 dark:border-slate-700 bg-white dark:bg-[#0B0F17] text-slate-800 dark:text-slate-100 text-xs font-semibold cursor-pointer whitespace-nowrap',
+          text: isAr ? 'أداة المحاكاة الكاملة' : 'Open Sandbox Tab',
+          onClick: () => setState({ adminTab: 'auto-deposit-test' }),
+        })
+      )
+    ),
     el(
       'form',
       {

@@ -2,6 +2,7 @@ import { renderBottomNav, renderFloatingSocialButton, renderTopHeader } from './
 import { renderModal, renderToast } from './components/Modals.js';
 import { renderSidebar } from './components/Sidebar.js';
 import { renderSpinnerOverlay } from './components/Spinner.js';
+import { clearOrderDispatchedToast } from './components/TransientOrderToast.js';
 import { clear, el } from './dom.js';
 import { bootstrapApp, setState, state, subscribe } from './state.js';
 import { renderAdminView } from './views/AdminView.js';
@@ -126,7 +127,13 @@ function renderRouteErrorNotice(err) {
   );
 }
 
+let lastRenderedRoute = null;
+
 function renderApp(root) {
+  if (lastRenderedRoute !== null && lastRenderedRoute !== state.route) {
+    clearOrderDispatchedToast();
+  }
+  lastRenderedRoute = state.route;
   clear(root);
 
   if (state.route === 'login' || state.route === 'register' || state.route === 'auth') {
@@ -164,8 +171,8 @@ function renderApp(root) {
         'main',
         {
           className: `flex-1 mx-auto w-full min-w-0 ${
-            state.route === 'admin' ? 'max-w-[1380px]' : 'max-w-6xl'
-          } px-3 sm:px-4 py-4 sm:py-6`,
+            state.route === 'admin' ? 'max-w-[1380px]' : 'max-w-[1220px]'
+          } px-2.5 sm:px-4 py-4 sm:py-6`,
         },
         mainContent
       ),

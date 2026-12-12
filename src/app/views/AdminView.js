@@ -362,13 +362,37 @@ export function renderAdminView() {
               })
             )
           ),
-          el('button', {
-            type: 'button',
-            className:
-              'w-full py-2.5 px-4 rounded-xl bg-gradient-to-r from-[#0284C7] to-[#0EA5E9] hover:opacity-95 text-white text-xs font-semibold cursor-pointer whitespace-nowrap',
-            text: isAr ? 'إدارة طلبات الشحن' : 'Manage Recharge Requests',
-            onClick: () => setState({ adminTab: 'recharges' }),
-          })
+          el(
+            'div',
+            { className: 'flex flex-wrap items-center gap-2' },
+            el('button', {
+              type: 'button',
+              className:
+                'flex-1 min-w-[140px] py-2.5 px-4 rounded-xl bg-gradient-to-r from-[#0284C7] to-[#0EA5E9] hover:opacity-95 text-white text-xs font-semibold cursor-pointer whitespace-nowrap',
+              text: isAr ? 'إدارة طلبات الشحن' : 'Manage Recharge Requests',
+              onClick: () => setState({ adminTab: 'recharges' }),
+            }),
+            el('button', {
+              type: 'button',
+              className:
+                'py-2.5 px-4 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 text-xs font-extrabold cursor-pointer whitespace-nowrap shadow-xs transition-colors',
+              text: isAr ? 'اختبار الإيداع التلقائي' : 'Auto-Deposit Test',
+              onClick: async () => {
+                setState({ adminTab: 'auto-deposit-test' });
+                try {
+                  const res = await apiFetch('/api/admin/auto-deposit-sandbox', { silent: true });
+                  setState({
+                    adminAutoDepositSandbox: {
+                      ...state.adminAutoDepositSandbox,
+                      ...res,
+                    },
+                  });
+                } catch {
+                  // ignore background refresh
+                }
+              },
+            })
+          )
         ),
 
         el(
@@ -458,6 +482,87 @@ export function renderAdminView() {
               el('span', { className: 'text-sm font-bold font-mono-num text-emerald-700 dark:text-emerald-300', text: p.value })
             )
           )
+        )
+      ),
+
+      // One-Click Auto-Deposit Sandbox Strip («اختبار الإيداع التلقائي»)
+      el(
+        'section',
+        {
+          className:
+            'rounded-2xl border border-amber-300 dark:border-amber-700/70 bg-gradient-to-r from-amber-50/85 via-white to-sky-50/70 dark:from-amber-950/30 dark:via-[#111827] dark:to-sky-950/25 p-5 flex flex-col lg:flex-row lg:items-center justify-between gap-4 shadow-sm',
+        },
+        el(
+          'div',
+          { className: 'flex items-start gap-3.5' },
+          el(
+            'div',
+            {
+              className:
+                'w-11 h-11 rounded-xl bg-amber-500/20 border border-amber-400/50 text-amber-700 dark:text-amber-300 flex items-center justify-center shrink-0',
+            },
+            svgIcon('shield', 'w-5 h-5')
+          ),
+          el(
+            'div',
+            { className: 'space-y-1' },
+            el('h2', {
+              className: 'text-sm font-extrabold text-slate-900 dark:text-white',
+              text: isAr ? 'اختبار الإيداع التلقائي (سيريتل كاش / شام كاش)' : 'Auto-Deposit Simulation & Test (Syriatel / Sham Cash)',
+            }),
+            el('p', {
+              className: 'text-xs text-slate-600 dark:text-slate-300',
+              text: isAr
+                ? 'اختبر مسار الإيداع التلقائي الكامل بضغطة واحدة دون تحويل أموال حقيقية، مع عرض تفاصيل العمولة والمبلغ ومنع التكرار والرصيد التجريبي المعزول.'
+                : 'Test the complete auto-deposit pipeline in one click with zero real transfers, displaying fee, amount, duplicate lock, and isolated sandbox balance.',
+            })
+          )
+        ),
+        el(
+          'div',
+          { className: 'flex flex-wrap items-center gap-2 shrink-0' },
+          el('button', {
+            type: 'button',
+            className:
+              'px-4 py-2.5 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 text-xs font-extrabold cursor-pointer whitespace-nowrap shadow-xs transition-colors',
+            text: isAr ? 'اختبار الإيداع التلقائي' : 'Auto-Deposit Test',
+            onClick: async () => {
+              try {
+                const res = await apiFetch('/api/admin/auto-deposit-sandbox/run-suite', {
+                  method: 'POST',
+                  body: { provider_preset: 'syriatel' },
+                });
+                const fresh = await apiFetch('/api/admin/auto-deposit-sandbox', { silent: true }).catch(() => null);
+                setState({
+                  adminTab: 'auto-deposit-test',
+                  adminAutoDepositSandbox: {
+                    ...state.adminAutoDepositSandbox,
+                    ...(fresh || {}),
+                    config: res?.config || fresh?.config || state.adminAutoDepositSandbox?.config,
+                    stats: res?.stats || fresh?.stats || state.adminAutoDepositSandbox?.stats,
+                    lastReport: res?.report || null,
+                    selectedRunId: res?.run_id || null,
+                  },
+                });
+                showToast(
+                  isAr
+                    ? 'تم تشغيل اختبار الإيداع التلقائي (سيريتل كاش) وعرض التفاصيل'
+                    : 'Auto-Deposit Syriatel Cash test completed',
+                  res?.report?.passed ? 'success' : 'error'
+                );
+              } catch (err) {
+                setState({ adminTab: 'auto-deposit-test' });
+                showToast(err.message, 'error');
+              }
+            },
+          }),
+          el('button', {
+            type: 'button',
+            className:
+              'px-3.5 py-2.5 rounded-xl border border-sky-200 dark:border-slate-700 bg-white dark:bg-[#0B0F17] hover:bg-sky-50 dark:hover:bg-slate-800 text-slate-800 dark:text-slate-100 text-xs font-semibold cursor-pointer whitespace-nowrap transition-colors',
+            text: isAr ? 'فتح لوحة المحاكاة' : 'Open Sandbox Console',
+            onClick: () => setState({ adminTab: 'auto-deposit-test' }),
+          })
         )
       ),
 
@@ -740,16 +845,60 @@ export function renderAdminView() {
                   : null
               ),
               ord.provider_extracted_reply || ord.replay_api
-                ? el(
-                    'div',
-                    { className: 'pt-2 border-t border-sky-200/70 dark:border-slate-800' },
-                    el('p', { className: 'text-[10px] text-slate-500 dark:text-slate-400 mb-1', text: isAr ? 'رد المزود الكامل / الكود المستخرج' : 'Full Extracted Provider Reply' }),
-                    el('pre', {
-                      dir: 'ltr',
-                      className: 'rounded-lg border border-emerald-200 dark:border-emerald-900/60 bg-white dark:bg-[#111827] px-3 py-2 font-mono-num font-semibold text-emerald-700 dark:text-emerald-300 whitespace-pre-wrap break-all leading-relaxed',
-                      text: ord.provider_extracted_reply || ord.replay_api,
-                    })
-                  )
+                ? (() => {
+                    const extractedStr = String(ord.provider_extracted_reply || '').trim();
+                    const replayStr = String(ord.replay_api || '').trim();
+                    const primaryReply = extractedStr || replayStr;
+                    return el(
+                      'div',
+                      { className: 'pt-2 border-t border-sky-200/70 dark:border-slate-800 space-y-2' },
+                      el(
+                        'div',
+                        { className: 'flex flex-wrap items-center justify-between gap-2' },
+                        el('p', {
+                          className: 'text-[10px] font-bold text-slate-500 dark:text-slate-400',
+                          text: isAr ? 'رد المزود الكامل / الكود المستخرج' : 'Full Extracted Provider Reply',
+                        }),
+                        el(
+                          'button',
+                          {
+                            type: 'button',
+                            className:
+                              'inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-emerald-600 hover:bg-emerald-700 text-white text-[10px] font-semibold cursor-pointer',
+                            onClick: async () => {
+                              await navigator.clipboard.writeText(
+                                replayStr && extractedStr && replayStr !== extractedStr
+                                  ? `${extractedStr}\n\nreplay_api:\n${replayStr}`
+                                  : primaryReply
+                              );
+                              showToast(t(lang, 'copied'), 'success');
+                            },
+                          },
+                          svgIcon('copy', 'w-3 h-3'),
+                          el('span', { text: isAr ? 'نسخ الرد الكامل' : 'Copy Full Reply' })
+                        )
+                      ),
+                      el('pre', {
+                        dir: 'ltr',
+                        className:
+                          'max-h-56 overflow-auto rounded-lg border border-emerald-200 dark:border-emerald-900/60 bg-white dark:bg-[#111827] px-3 py-2 font-mono-num font-semibold text-emerald-700 dark:text-emerald-300 whitespace-pre-wrap break-words leading-relaxed',
+                        text: primaryReply,
+                      }),
+                      replayStr && extractedStr && replayStr !== extractedStr
+                        ? el(
+                            'div',
+                            { className: 'space-y-1' },
+                            el('p', { className: 'text-[10px] font-bold text-slate-500 dark:text-slate-400', text: 'replay_api:' }),
+                            el('pre', {
+                              dir: 'ltr',
+                              className:
+                                'max-h-44 overflow-auto rounded-lg border border-sky-200 dark:border-slate-700 bg-white dark:bg-[#111827] px-3 py-2 font-mono-num text-[11px] text-slate-800 dark:text-slate-100 whitespace-pre-wrap break-words',
+                              text: replayStr,
+                            })
+                          )
+                        : null
+                    );
+                  })()
                 : null,
               ord.provider_last_error
                 ? el(
@@ -760,19 +909,28 @@ export function renderAdminView() {
                   )
                 : null,
               ord.provider_raw_response
-                ? el(
-                    'details',
-                    { className: 'pt-1' },
-                    el('summary', {
-                      className: 'cursor-pointer text-[11px] font-semibold text-[#0284C7] dark:text-[#38BDF8] select-none',
-                      text: isAr ? 'عرض استجابة المزود الخام (Raw JSON / Text)' : 'View Raw Provider Response',
-                    }),
-                    el('pre', {
-                      dir: 'ltr',
-                      className: 'mt-1.5 max-h-48 overflow-auto rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#111827] p-2.5 font-mono-num text-[11px] text-slate-700 dark:text-slate-200 whitespace-pre-wrap break-all',
-                      text: ord.provider_raw_response,
-                    })
-                  )
+                ? (() => {
+                    let formattedRaw = String(ord.provider_raw_response || '');
+                    try {
+                      formattedRaw = JSON.stringify(JSON.parse(formattedRaw), null, 2);
+                    } catch {
+                      // keep raw text as-is
+                    }
+                    return el(
+                      'details',
+                      { className: 'pt-1' },
+                      el('summary', {
+                        className: 'cursor-pointer text-[11px] font-semibold text-[#0284C7] dark:text-[#38BDF8] select-none',
+                        text: isAr ? 'عرض استجابة المزود الكاملة (Full Raw Response)' : 'View Full Raw Provider Response',
+                      }),
+                      el('pre', {
+                        dir: 'ltr',
+                        className:
+                          'mt-1.5 max-h-80 overflow-auto rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#111827] p-2.5 font-mono-num text-[11px] text-slate-700 dark:text-slate-200 whitespace-pre-wrap break-words',
+                        text: formattedRaw,
+                      })
+                    );
+                  })()
                 : null
             )
           : null,
@@ -2000,14 +2158,29 @@ export function renderAdminView() {
                   className:
                     'px-3 py-1.5 rounded-lg text-xs font-semibold text-rose-600 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/40 cursor-pointer',
                   text: isAr ? 'حذف' : 'Delete',
-                  onClick: async () => {
-                    try {
-                      await apiFetch(`/api/admin/categories/${c.id}`, { method: 'DELETE' });
-                      showToast(isAr ? 'تم حذف القسم' : 'Category deleted', 'success');
-                      await loadAdminData();
-                    } catch (err) {
-                      showToast(err.message, 'error');
+                  onClick: () => {
+                    const subTreeIds = new Set([cid]);
+                    const queue = [cid];
+                    while (queue.length > 0) {
+                      const cur = queue.shift();
+                      for (const childCat of categories || []) {
+                        const childId = Number(childCat.id);
+                        if (Number(childCat.parent_id || 0) === cur && !subTreeIds.has(childId)) {
+                          subTreeIds.add(childId);
+                          queue.push(childId);
+                        }
+                      }
                     }
+                    const subCount = Math.max(0, subTreeIds.size - 1);
+                    const prodCount = (adminProducts || []).filter((p) =>
+                      subTreeIds.has(Number(p.category_id))
+                    ).length;
+                    setState({
+                      modal: {
+                        type: 'confirm-delete-category',
+                        data: { category: c, subCount, prodCount },
+                      },
+                    });
                   },
                 })
               )

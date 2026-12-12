@@ -1,4 +1,5 @@
 import { registerDynamicCurrencies } from './i18n.js';
+import { clearOrderDispatchedToast } from './components/TransientOrderToast.js';
 import { compressImageToWebp, formatFileSize } from './imageUtils.js';
 import { prefetchPriorityImages } from './media.js';
 import {
@@ -521,6 +522,7 @@ export async function bootstrapApp() {
 }
 
 export async function navigate(route, extra = {}) {
+  clearOrderDispatchedToast();
   state.sidebarOpen = false;
   state.adminSidebarOpen = false;
   state.route = route;

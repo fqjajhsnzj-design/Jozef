@@ -216,6 +216,7 @@ function migrateDatabase(): void {
       AND (COALESCE(TRIM(sam_tx_id), '') != '' OR COALESCE(TRIM(reference_code), '') != '');
   `);
 
+  ensureColumn('sliders', 'image_position', "TEXT NOT NULL DEFAULT 'center'");
   ensureColumn('orders', 'cost_price_usd', 'REAL NOT NULL DEFAULT 0.0');
   ensureColumn('orders', 'order_source', "TEXT NOT NULL DEFAULT 'web'");
   ensureColumn('orders', 'vip_tier_id', 'INTEGER');

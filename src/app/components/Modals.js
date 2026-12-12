@@ -396,56 +396,153 @@ export function renderModal() {
       ? orderMsgs.order_title_failed || (isAr ? 'عذراً، تعذر تنفيذ الطلب ❌' : 'Order Failed')
       : isCompleted
         ? orderMsgs.order_title_success || t(lang, 'orderConfirmedTitle')
-        : orderMsgs.order_title_processing || (isAr ? 'طلبك قيد التنفيذ ⏳' : 'Order Processing');
+        : orderMsgs.order_title_processing || (isAr ? 'تم تأكيد الطلب وإرساله للمزود' : 'Order Accepted & Processing');
+
+    const receiptReply = String(
+      order.provider_extracted_reply ||
+        order.replay_api ||
+        order.redeemed_code ||
+        (isRejected ? order.admin_note : '') ||
+        ''
+    ).trim();
+
+    const formatFullRawResponse = (rawVal) => {
+      const str = String(rawVal || '').trim();
+      if (!str) return '';
+      try {
+        return JSON.stringify(JSON.parse(str), null, 2);
+      } catch {
+        return str;
+      }
+    };
+    const fullRawText = formatFullRawResponse(order.provider_raw_response);
+    const fullReplayText = String(order.replay_api || '').trim();
 
     const boxCls = isRejected
-      ? 'rounded-xl bg-rose-50 dark:bg-rose-950/50 border border-rose-200 dark:border-rose-900 p-4 flex items-center gap-3 text-rose-700 dark:text-rose-300'
-      : isCompleted
-        ? 'rounded-xl bg-emerald-50 dark:bg-emerald-950/50 border border-emerald-200 dark:border-emerald-900 p-4 flex items-center gap-3 text-emerald-700 dark:text-emerald-300'
-        : 'rounded-xl bg-amber-50 dark:bg-amber-950/50 border border-amber-200 dark:border-amber-900 p-4 flex items-center gap-3 text-amber-700 dark:text-amber-300';
+      ? 'rounded-xl bg-rose-50 dark:bg-rose-950/50 border border-rose-200 dark:border-rose-900 p-4 flex items-start gap-3 text-rose-700 dark:text-rose-300'
+      : 'rounded-xl bg-emerald-50/75 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-900 p-4 space-y-2 text-slate-800 dark:text-slate-100';
 
     bodyContent = el(
       'div',
       { className: 'space-y-4' },
+      !isRejected
+        ? el(
+            'div',
+            {
+              className:
+                'rounded-2xl border border-emerald-200/90 dark:border-emerald-800/70 bg-gradient-to-b from-emerald-50/90 to-white dark:from-emerald-950/45 dark:to-[#0B0F17] p-5 text-center space-y-2.5 es-success-pop',
+            },
+            el(
+              'div',
+              {
+                className:
+                  'w-16 h-16 mx-auto rounded-full bg-emerald-500 text-white flex items-center justify-center shadow-[0_10px_28px_-6px_rgba(16,185,129,0.6)] ring-4 ring-emerald-100 dark:ring-emerald-950/70',
+              },
+              svgIcon('check', 'w-8 h-8 stroke-[2.75] text-white')
+            ),
+            el('h3', {
+              className: 'text-lg font-extrabold tracking-tight text-emerald-700 dark:text-emerald-300',
+              text: t(lang, 'orderSuccessHeading'),
+            }),
+            el('p', {
+              className: 'text-xs font-semibold text-slate-600 dark:text-slate-300',
+              text: isCompleted
+                ? t(lang, 'orderSuccessSub')
+                : isAr
+                  ? 'تم تأكيد الرصيد وإرسال الطلب إلى المزود بنجاح'
+                  : 'Balance verified & order dispatched successfully',
+            })
+          )
+        : null,
       el(
         'div',
         { className: boxCls },
-        svgIcon(isRejected ? 'alert' : 'check-circle', 'w-6 h-6 shrink-0'),
+        isRejected ? svgIcon('alert', 'w-6 h-6 shrink-0 mt-0.5') : null,
         el(
           'div',
-          {},
+          { className: 'min-w-0 flex-1 space-y-1.5' },
           el('p', {
             className: 'text-sm font-bold',
             text: `${t(lang, 'orderCode')}: ${order.order_code}`,
           }),
           el('p', {
-            className: 'text-xs mt-0.5',
+            className: 'text-xs opacity-90',
             text: `${isAr ? order.product_name_ar : order.product_name_en} × ${order.quantity} · ${formatMoney(order.total_price_usd, currency, rates)}`,
           }),
-          (() => {
-            const receiptReply = String(
-              order.provider_extracted_reply ||
-                order.replay_api ||
-                order.redeemed_code ||
-                (isRejected ? order.admin_note : '') ||
-                ''
-            ).trim();
-            return receiptReply
-              ? el('p', {
+          receiptReply
+            ? el(
+                'div',
+                { className: 'pt-2 space-y-1.5' },
+                el(
+                  'div',
+                  { className: 'flex items-center justify-between gap-2' },
+                  el('span', {
+                    className: 'text-[11px] font-bold text-slate-600 dark:text-slate-300',
+                    text: isRejected
+                      ? isAr ? 'رد المزود / سبب الرفض:' : 'Provider Reply / Reason:'
+                      : isAr ? 'الرد / الكود المستلم:' : 'Received Reply / Code:',
+                  }),
+                  el(
+                    'button',
+                    {
+                      type: 'button',
+                      className:
+                        'inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-[11px] font-semibold cursor-pointer',
+                      onClick: async () => {
+                        await navigator.clipboard.writeText(receiptReply);
+                        showToast(t(lang, 'copied'), 'success');
+                      },
+                    },
+                    svgIcon('copy', 'w-3 h-3'),
+                    el('span', { text: t(lang, 'copyFullResponse') })
+                  )
+                ),
+                el('pre', {
                   dir: 'ltr',
-                  className: `text-xs font-mono-num font-bold mt-1.5 whitespace-pre-wrap break-words ${
+                  className: `max-h-40 overflow-auto rounded-xl border bg-white dark:bg-[#0B0F17] p-2.5 text-xs font-mono-num font-bold whitespace-pre-wrap break-words leading-relaxed ${
                     isRejected
-                      ? 'text-rose-700 dark:text-rose-300'
-                      : 'text-emerald-700 dark:text-emerald-300'
+                      ? 'border-rose-200 dark:border-rose-800 text-rose-700 dark:text-rose-300'
+                      : 'border-emerald-200 dark:border-emerald-800 text-emerald-700 dark:text-emerald-300'
                   }`,
                   text: receiptReply,
                 })
-              : null;
-          })(),
+              )
+            : null,
+          fullRawText || (fullReplayText && fullReplayText !== receiptReply)
+            ? el(
+                'details',
+                { className: 'pt-1.5' },
+                el('summary', {
+                  className:
+                    'cursor-pointer text-[11px] font-bold text-[#0284C7] dark:text-[#38BDF8] select-none',
+                  text: t(lang, 'fullResponseTitle'),
+                }),
+                el(
+                  'div',
+                  { className: 'mt-2 space-y-2' },
+                  fullReplayText && fullReplayText !== receiptReply
+                    ? el('pre', {
+                        dir: 'ltr',
+                        className:
+                          'max-h-40 overflow-auto rounded-lg border border-sky-200 dark:border-slate-700 bg-white dark:bg-[#0B0F17] p-2.5 font-mono-num text-[11px] text-slate-800 dark:text-slate-100 whitespace-pre-wrap break-words',
+                        text: fullReplayText,
+                      })
+                    : null,
+                  fullRawText
+                    ? el('pre', {
+                        dir: 'ltr',
+                        className:
+                          'max-h-48 overflow-auto rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#0B0F17] p-2.5 font-mono-num text-[11px] text-slate-700 dark:text-slate-200 whitespace-pre-wrap break-words',
+                        text: fullRawText,
+                      })
+                    : null
+                )
+              )
+            : null,
           (() => {
             const dur = getOrderDurationInfo(order, lang);
             return el('p', {
-              className: 'text-[11px] font-semibold mt-1 opacity-85',
+              className: 'text-[11px] font-semibold pt-1 opacity-80',
               text: `${t(lang, 'responseTimeLabel')}: ${dur.text}`,
             });
           })()
@@ -474,6 +571,92 @@ export function renderModal() {
             navigate('order-details', { order });
           },
         })
+      )
+    );
+  } else if (modal.type === 'confirm-delete-category') {
+    const cat = modal.data?.category || {};
+    const subCount = Number(modal.data?.subCount || 0);
+    const prodCount = Number(modal.data?.prodCount || 0);
+    const catLabel = isAr ? cat.name_ar : cat.name_en || cat.name_ar;
+    title = isAr ? 'تأكيد حذف القسم بالكامل' : 'Confirm Full Category Deletion';
+    let deletingCat = false;
+
+    const confirmDeleteBtn = el('button', {
+      type: 'button',
+      className:
+        'flex-1 py-2.5 px-4 rounded-xl bg-rose-600 hover:bg-rose-500 text-white text-xs font-bold cursor-pointer disabled:opacity-60',
+      text: isAr ? 'نعم، حذف القسم وكل ما بداخله' : 'Yes, Delete Category & All Contents',
+      onClick: async () => {
+        if (deletingCat) return;
+        deletingCat = true;
+        confirmDeleteBtn.disabled = true;
+        confirmDeleteBtn.textContent = isAr ? 'جاري الحذف...' : 'Deleting...';
+        try {
+          const res = await apiFetch(`/api/admin/categories/${cat.id}`, { method: 'DELETE' });
+          const boot = await apiFetch('/api/bootstrap', { silent: true }).catch(() => null);
+          if (boot) {
+            setState({
+              categories: boot.categories || state.categories,
+              products: boot.products || state.products,
+            });
+          }
+          await loadAdminData();
+          closeModal();
+          const pCnt = Number(res?.deleted_products_count || 0);
+          showToast(
+            isAr
+              ? `تم حذف القسم بالكامل${pCnt > 0 ? ` مع ${pCnt} منتج` : ''}`
+              : `Category deleted${pCnt > 0 ? ` along with ${pCnt} product(s)` : ''}`,
+            'success'
+          );
+        } catch (err) {
+          deletingCat = false;
+          confirmDeleteBtn.disabled = false;
+          confirmDeleteBtn.textContent = isAr
+            ? 'نعم، حذف القسم وكل ما بداخله'
+            : 'Yes, Delete Category & All Contents';
+          showToast(err.message, 'error');
+        }
+      },
+    });
+
+    bodyContent = el(
+      'div',
+      { className: 'space-y-4' },
+      el(
+        'div',
+        {
+          className:
+            'rounded-xl border border-rose-200 dark:border-rose-900 bg-rose-50 dark:bg-rose-950/40 p-4 flex items-start gap-3 text-rose-800 dark:text-rose-200',
+        },
+        svgIcon('alert', 'w-5 h-5 shrink-0 mt-0.5 text-rose-600 dark:text-rose-400'),
+        el(
+          'div',
+          { className: 'space-y-1.5 text-xs leading-relaxed' },
+          el('p', {
+            className: 'font-bold',
+            text: isAr
+              ? `هل أنت متأكد من حذف القسم «${catLabel}»؟`
+              : `Are you sure you want to delete «${catLabel}»?`,
+          }),
+          el('p', {
+            text: isAr
+              ? `سيتم حذف القسم مباشرةً مع جميع الأقسام الفرعية (${subCount}) وجميع المنتجات المرتبطة به (${prodCount}) من الواجهة ولوحة الإدارة.`
+              : `This will immediately remove the category along with ${subCount} subcategory(s) and ${prodCount} product(s) from both Storefront and Admin.`,
+          })
+        )
+      ),
+      el(
+        'div',
+        { className: 'flex items-center gap-2.5' },
+        el('button', {
+          type: 'button',
+          className:
+            'px-4 py-2.5 rounded-xl border border-sky-200 dark:border-slate-700 bg-white dark:bg-[#0B0F17] text-slate-700 dark:text-slate-200 text-xs font-semibold cursor-pointer',
+          text: isAr ? 'إلغاء' : 'Cancel',
+          onClick: closeModal,
+        }),
+        confirmDeleteBtn
       )
     );
   } else if (modal.type === 'order-failed') {

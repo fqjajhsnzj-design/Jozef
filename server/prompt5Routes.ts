@@ -16,6 +16,7 @@ import {
   isSafeImageOrDataUrl,
   isSafeUrl,
   isValidHexColor,
+  normalizeSliderImagePosition,
   sanitizeUser,
   verifyTotpCode,
   writeProjectThemeFile,
@@ -607,6 +608,7 @@ export function createPrompt5Router(
           subtitle_ar: string;
           subtitle_en: string;
           image_url: string;
+          image_position?: string;
           link_url: string;
           sort_order: number;
           is_active: number;
@@ -622,6 +624,10 @@ export function createPrompt5Router(
     const subtitleAr = String(req.body?.subtitle_ar ?? existing.subtitle_ar).trim();
     const subtitleEn = String(req.body?.subtitle_en ?? existing.subtitle_en).trim();
     const imageUrl = String(req.body?.image_url ?? existing.image_url).trim();
+    const imagePosition =
+      req.body?.image_position !== undefined
+        ? normalizeSliderImagePosition(req.body.image_position)
+        : normalizeSliderImagePosition(existing.image_position);
     const linkUrl = String(req.body?.link_url ?? existing.link_url).trim();
     const sortOrder =
       req.body?.sort_order !== undefined ? Number(req.body.sort_order) : existing.sort_order;
@@ -635,8 +641,19 @@ export function createPrompt5Router(
 
     const finalLinkUrl = linkUrl || '#categories';
     db.prepare(
-      `UPDATE sliders SET title_ar = ?, title_en = ?, subtitle_ar = ?, subtitle_en = ?, image_url = ?, link_url = ?, sort_order = ?, is_active = ? WHERE id = ?`
-    ).run(titleAr || 'JOZEF CARD', titleEn || titleAr || 'JOZEF CARD', subtitleAr, subtitleEn, imageUrl, finalLinkUrl, sortOrder, isActive, id);
+      `UPDATE sliders SET title_ar = ?, title_en = ?, subtitle_ar = ?, subtitle_en = ?, image_url = ?, image_position = ?, link_url = ?, sort_order = ?, is_active = ? WHERE id = ?`
+    ).run(
+      titleAr || 'JOZEF CARD',
+      titleEn || titleAr || 'JOZEF CARD',
+      subtitleAr,
+      subtitleEn,
+      imageUrl,
+      imagePosition,
+      finalLinkUrl,
+      sortOrder,
+      isActive,
+      id
+    );
 
     const updated = db.prepare('SELECT * FROM sliders WHERE id = ?').get(id);
     res.json({ slider: updated });

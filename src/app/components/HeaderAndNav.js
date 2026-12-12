@@ -31,7 +31,7 @@ export function renderTopHeader() {
     el(
       'div',
       {
-        className: 'mx-auto max-w-6xl px-3 sm:px-4 h-14 sm:h-16 flex items-center justify-between gap-2 sm:gap-4',
+        className: 'mx-auto max-w-[1220px] px-2.5 sm:px-4 h-14 sm:h-16 flex items-center justify-between gap-2 sm:gap-4',
       },
       // Right/Start Zone: Sidebar Toggle + Brand Logo
       el(

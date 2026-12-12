@@ -2,6 +2,7 @@ import { clear, el, isSafeHref, isSafeImagePreviewUrl, renderSafeRichText, strip
 import { formatMoney, formatUsdPrecise, t } from '../i18n.js';
 import { svgIcon } from '../icons.js';
 import { resolveFastMediaUrl } from '../media.js';
+import { showOrderCooldownToast, showOrderDispatchedToast } from '../components/TransientOrderToast.js';
 import { apiFetch, navigate, setState, showToast, state } from '../state.js';
 
 let sliderInterval = null;
@@ -9,6 +10,24 @@ let currentSlideIndex = 0;
 let level2SearchQuery = '';
 let level3SearchQuery = '';
 let level3AvailFilter = 'all'; // 'all' | 'available'
+const orderCooldownMap = new Map();
+
+function normalizeTargetInputsKey(inputs) {
+  if (!inputs || typeof inputs !== 'object' || Array.isArray(inputs)) return '';
+  const pairs = [];
+  const keys = Object.keys(inputs).sort((a, b) => a.localeCompare(b));
+  for (const key of keys) {
+    const k = String(key || '').trim().toLowerCase();
+    const v = String(inputs[key] ?? '')
+      .trim()
+      .replace(/\s+/g, ' ')
+      .toLowerCase();
+    if (k && v) {
+      pairs.push(`${k}=${v}`);
+    }
+  }
+  return pairs.join('&');
+}
 
 function stopSliderTimer() {
   if (sliderInterval) {
@@ -48,6 +67,9 @@ function renderFullBleedCover(
 ) {
   const priority = Boolean(options.priority);
   const fitMode = options.fit === 'contain' ? 'contain' : 'cover';
+  const objectPos = typeof options.objectPosition === 'string' && options.objectPosition.trim()
+    ? options.objectPosition.trim()
+    : 'center';
   const container = el('div', {
     className:
       fitMode === 'contain'
@@ -80,8 +102,9 @@ function renderFullBleedCover(
       fetchpriority: priority ? 'high' : 'auto',
       referrerPolicy: 'no-referrer',
       draggable: 'false',
+      style: fitMode === 'cover' ? { objectPosition: objectPos } : undefined,
       className: `w-full h-full ${
-        fitMode === 'contain' ? 'object-contain object-center' : 'object-cover object-center'
+        fitMode === 'contain' ? 'object-contain object-center' : 'object-cover'
       } ${imgHoverClass} transition-all duration-300 opacity-0`,
       onLoad: (e) => {
         container.classList.remove('es-sky-img-loading');
@@ -203,6 +226,7 @@ function renderSlider() {
       renderFullBleedCover(slide.image_url, title || 'Banner', 'sparkles', '', {
         priority: idx === 0,
         fit: 'cover',
+        objectPosition: slide.image_position || 'center',
       }),
       title || subtitle
         ? el(
@@ -359,18 +383,23 @@ function getLayoutGridClasses(groupKey, defaults) {
     const isLegacyUntouched =
       Number(layout.cols_mobile) === 2 && String(layout.shape || '') === '1:1';
     const mobCount = isLegacyUntouched
-      ? 3
-      : Number(layout.cols_mobile || defaults.cols_mobile || 3);
-    const mob = MOBILE_GRID_COLS[mobCount] || MOBILE_GRID_COLS[3];
-    const smClass = mobCount >= 3 ? 'sm:grid-cols-3' : 'sm:grid-cols-2';
+      ? 2
+      : Number(layout.cols_mobile || defaults.cols_mobile || 2);
+    const mob =
+      mobCount === 1
+        ? 'grid-cols-1'
+        : mobCount >= 3
+          ? 'grid-cols-2 min-[520px]:grid-cols-3'
+          : 'grid-cols-2';
+    const smClass = mobCount === 1 ? 'sm:grid-cols-2' : 'sm:grid-cols-3';
     const shape =
       layout.shape === '16:9'
-        ? 'aspect-video'
+        ? 'aspect-[16/10]'
         : layout.shape === '4:3'
-          ? 'aspect-[4/3]'
-          : 'aspect-[16/10]';
+          ? 'aspect-[5/4]'
+          : 'aspect-[4/3]';
     return {
-      gridClass: `grid ${mob} ${smClass} ${desk} gap-2 sm:gap-4 items-stretch`,
+      gridClass: `grid ${mob} ${smClass} ${desk} gap-2 sm:gap-2.5 lg:gap-3 items-stretch`,
       shapeClass: shape,
     };
   }
@@ -678,7 +707,7 @@ function renderSquarePackageTile(product, categoryFallbackImage = '', options = 
 }
 
 
-function renderFullBleedCategoryTile(cat, shapeClass, subtitleText, onClick, options = {}) {
+function renderFullBleedCategoryTile(cat, shapeClass, _subtitleText, onClick, options = {}) {
   const { lang, settings } = state;
   const colors = settings?.theme_colors_json || {};
   const catTitleColorCls = getTitleColorClass(
@@ -688,52 +717,40 @@ function renderFullBleedCategoryTile(cat, shapeClass, subtitleText, onClick, opt
   );
   const title = lang === 'ar' ? cat.name_ar : cat.name_en;
   const imageAspectClass =
-    shapeClass === 'aspect-video' || shapeClass === 'aspect-[16/9]'
-      ? 'aspect-video'
-      : shapeClass === 'aspect-[4/3]'
-        ? 'aspect-[4/3]'
-        : 'aspect-[16/10]';
+    shapeClass === 'aspect-[5/4]'
+      ? 'aspect-[5/4]'
+      : shapeClass === 'aspect-[16/10]'
+        ? 'aspect-[16/10]'
+        : 'aspect-[4/3]';
 
   return el(
     'button',
     {
       type: 'button',
+      'aria-label': title,
       className:
-        'group min-w-0 w-full h-full overflow-hidden p-0 rounded-xl sm:rounded-2xl es-sky-card flex flex-col text-center cursor-pointer hover:-translate-y-0.5 transition-all',
+        'group min-w-0 w-full flex flex-col items-center text-center cursor-pointer bg-transparent p-0 focus:outline-none',
       onClick,
     },
     el(
       'div',
       {
-        className: `w-full ${imageAspectClass} shrink-0 overflow-hidden bg-sky-50/70 dark:bg-[#0B0F17]`,
+        className: `w-full ${imageAspectClass} rounded-2xl overflow-hidden bg-sky-50/70 dark:bg-[#0B0F17] shadow-[0_8px_20px_-10px_rgba(2,132,199,0.28)] dark:shadow-[0_10px_24px_-10px_rgba(0,0,0,0.75)] group-hover:-translate-y-0.5 group-hover:shadow-[0_14px_28px_-10px_rgba(14,165,233,0.38)] transition-all duration-200`,
       },
-      renderFullBleedCover(cat.image_url, title, cat.icon_key || 'grid', 'group-hover:scale-[1.03]', {
+      renderFullBleedCover(cat.image_url, title, cat.icon_key || 'grid', 'group-hover:scale-[1.04]', {
         ...options,
-        fit: 'contain',
+        fit: 'cover',
       })
     ),
-    el(
-      'div',
-      {
-        className:
-          'flex-1 w-full px-1.5 py-1.5 sm:px-2.5 sm:py-2 border-t border-sky-100 dark:border-slate-800 bg-white dark:bg-[#111827] flex flex-col items-center justify-center gap-0.5',
-      },
-      el('h3', {
-        className: `w-full text-[11px] sm:text-[13px] font-bold ${catTitleColorCls} leading-tight text-center line-clamp-2 break-words`,
-        text: title,
-      }),
-      subtitleText
-        ? el('p', {
-            className: 'w-full text-[10px] sm:text-[11px] font-medium font-mono-num text-slate-500 dark:text-slate-400 text-center truncate',
-            text: subtitleText,
-          })
-        : null
-    )
+    el('h3', {
+      className: `w-full pt-2 px-1 text-xs sm:text-[13.5px] font-bold ${catTitleColorCls} leading-[1.25] text-center line-clamp-2 break-words`,
+      text: title,
+    })
   );
 }
 
 export function renderStorefrontHome() {
-  const { lang, categories, products, searchQuery, user, settings } = state;
+  const { lang, categories, products, searchQuery, settings } = state;
   const topCategories = categories.filter((c) => !c.parent_id);
   const catLayout = getLayoutGridClasses('categories', { cols_desktop: 4, cols_mobile: 3, shape: '16:10' });
   const packageGridClass = getPackageSquareGridClass();
@@ -761,7 +778,7 @@ export function renderStorefrontHome() {
     value: searchQuery,
     placeholder: t(lang, 'searchPlaceholder'),
     className:
-      'w-full rounded-xl border border-sky-200 dark:border-slate-800 bg-white dark:bg-[#111827] ps-10 pe-4 py-3 text-sm text-slate-900 dark:text-white placeholder:text-slate-400 dark:placeholder:text-slate-500 focus:outline-none focus:ring-2 focus:ring-[#0EA5E9] shadow-sm',
+      'flex-1 min-w-0 bg-transparent ps-4 pe-2 py-2 text-sm text-slate-900 dark:text-white placeholder:text-slate-400 dark:placeholder:text-slate-500 focus:outline-none',
     onInput: (e) => {
       state.searchQuery = e.target.value;
       const resultsEl = document.getElementById('search-results-container');
@@ -774,6 +791,7 @@ export function renderStorefrontHome() {
   function renderSearchResultsInto(container) {
     const q = state.searchQuery.trim().toLowerCase();
     clear(container);
+    container.classList.toggle('hidden', !q);
     if (!q) return;
 
     const matchedSubs = categories.filter(
@@ -806,7 +824,7 @@ export function renderStorefrontHome() {
               }),
               el(
                 'div',
-                { className: 'grid grid-cols-3 sm:grid-cols-3 lg:grid-cols-4 gap-2 sm:gap-3.5 items-stretch' },
+                { className: catLayout.gridClass },
                 ...matchedSubs.map((sub) => {
                   const descIds = getDescendantCategoryIds(categories, sub.id);
                   const subCount = products.filter((p) => descIds.has(Number(p.category_id))).length;
@@ -814,7 +832,7 @@ export function renderStorefrontHome() {
                   const rootCat = ancestors[0] || sub;
                   return renderFullBleedCategoryTile(
                     sub,
-                    'aspect-[16/10]',
+                    catLayout.shapeClass,
                     `${subCount} ${t(lang, 'packagesCount')}`,
                     () => navigate('category', { categoryId: rootCat.id, subcategoryId: sub.id === rootCat.id ? null : sub.id })
                   );
@@ -842,111 +860,71 @@ export function renderStorefrontHome() {
     );
   }
 
-  const searchResultsContainer = el('div', { id: 'search-results-container' });
+  const searchResultsContainer = el('div', {
+    id: 'search-results-container',
+    className: searchQuery.trim() ? '' : 'hidden',
+  });
   if (searchQuery.trim()) {
     renderSearchResultsInto(searchResultsContainer);
   }
 
   return el(
     'div',
-    { className: 'space-y-4 sm:space-y-6' },
+    { className: 'space-y-4 sm:space-y-5' },
     // 1. Auto-rotating DB Slider
     renderSlider(),
 
-    // 1b. News Ticker Marquee
+    // 2. Blue News Ticker Marquee (directly above Search Bar)
     renderNewsTicker(),
 
-    // 2. Quick Recharge Strip with Sky Blue glow
+    // 3. Soft Rounded Pill Search Bar with Circular Search Action Button
     el(
-      'section',
+      'form',
       {
         className:
-          'rounded-2xl es-sky-banner p-4 sm:p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4',
+          'rounded-full bg-white dark:bg-[#111827] border border-sky-200/85 dark:border-slate-700/85 shadow-[0_8px_24px_-10px_rgba(2,132,199,0.22)] dark:shadow-[0_10px_26px_-10px_rgba(0,0,0,0.65)] p-1.5 flex items-center gap-2 focus-within:ring-2 focus-within:ring-[#0EA5E9]/45 transition-shadow',
+        onSubmit: (e) => {
+          e.preventDefault();
+          const resultsEl = document.getElementById('search-results-container');
+          if (resultsEl) {
+            renderSearchResultsInto(resultsEl);
+          }
+          if (!state.searchQuery.trim()) {
+            searchInput.focus();
+          }
+        },
       },
+      searchInput,
       el(
-        'div',
-        { className: 'flex items-center gap-3.5' },
-          el(
-            'div',
-            {
-              className:
-                'w-11 h-11 rounded-xl bg-white/15 dark:bg-[#0B0F17]/40 text-white border border-white/25 flex items-center justify-center shrink-0',
-            },
-            svgIcon('wallet', 'w-5 h-5')
-          ),
-          el(
-            'div',
-            {},
-            el('h2', {
-              className: 'text-sm sm:text-base font-bold text-white',
-              text: t(lang, 'quickRechargeTitle'),
-            }),
-            el('p', {
-              className: 'text-xs text-sky-100 mt-0.5',
-              text: t(lang, 'quickRechargeSubtitle'),
-            })
-          )
-        ),
-        el(
-          'button',
-          {
-            type: 'button',
-            className:
-              'inline-flex items-center justify-center gap-2 px-5 py-2.5 rounded-xl bg-white hover:bg-sky-50 dark:bg-[#05070B] dark:hover:bg-[#111827] border border-white/40 dark:border-slate-700 text-[#0284C7] dark:text-white text-xs sm:text-sm font-bold shadow-md transition-all whitespace-nowrap shrink-0 cursor-pointer',
-            onClick: () => (user ? navigate('recharge') : navigate('register')),
-          },
-          svgIcon('plus-circle', 'w-4 h-4'),
-          el('span', { text: t(lang, 'quickRechargeBtn') })
-        )
-      ),
-
-    // Global Search Bar
-    el(
-      'div',
-      { className: 'relative' },
-      el(
-        'span',
-        { className: 'absolute inset-y-0 start-3.5 flex items-center text-[#0284C7] dark:text-[#38BDF8] pointer-events-none' },
+        'button',
+        {
+          type: 'submit',
+          'aria-label': t(lang, 'searchPlaceholder'),
+          className:
+            'w-10 h-10 rounded-full bg-gradient-to-br from-[#0EA5E9] to-[#0284C7] hover:opacity-95 text-white flex items-center justify-center shrink-0 shadow-md shadow-sky-500/25 cursor-pointer transition-transform active:scale-95',
+        },
         svgIcon('search', 'w-4 h-4')
-      ),
-      searchInput
+      )
     ),
 
     searchResultsContainer,
 
-    // 3. Level 1 — Full-Bleed Main Categories Grid («جميع التصنيفات»)
+    // 3. Main Categories Grid directly below Search Bar
     el(
       'section',
-      { id: 'categories-section', className: 'space-y-4' },
-      el(
-        'div',
-        { className: 'flex items-center justify-between' },
-        el('h2', {
-          className: 'text-lg sm:text-xl font-bold text-slate-900 dark:text-white',
-          text: t(lang, 'allCategories'),
-        }),
-        el('span', {
-          className: 'text-xs font-mono-num text-[#0284C7] dark:text-[#38BDF8] font-semibold',
-          text: `${topCategories.length} ${lang === 'ar' ? 'تصنيف' : 'categories'}`,
-        })
-      ),
+      { id: 'categories-section', className: 'space-y-3 sm:space-y-4 pt-0.5' },
+      el('h2', {
+        className: 'text-base sm:text-lg font-bold text-slate-900 dark:text-white',
+        text: t(lang, 'allCategories'),
+      }),
       el(
         'div',
         { className: catLayout.gridClass },
-        ...topCategories.map((cat, idx) => {
-          const catSubs = categories.filter((s) => Number(s.parent_id || 0) === Number(cat.id));
-          const descIds = getDescendantCategoryIds(categories, cat.id);
-          const count = products.filter((p) => descIds.has(Number(p.category_id))).length;
-
-          const subtitle =
-            catSubs.length > 0
-              ? `${catSubs.length} ${t(lang, 'servicesCount')} · ${count} ${t(lang, 'packagesCount')}`
-              : `${count} ${t(lang, 'productsCount')}`;
-
-          return renderFullBleedCategoryTile(
+        ...topCategories.map((cat, idx) =>
+          renderFullBleedCategoryTile(
             cat,
             catLayout.shapeClass,
-            subtitle,
+            '',
             () => {
               level2SearchQuery = '';
               level3SearchQuery = '';
@@ -954,8 +932,8 @@ export function renderStorefrontHome() {
               navigate('category', { categoryId: cat.id, subcategoryId: null });
             },
             { priority: idx < 5 }
-          );
-        })
+          )
+        )
       )
     )
   );
@@ -1621,8 +1599,11 @@ export function renderProductOrderView() {
       'hidden rounded-xl border border-rose-200 dark:border-rose-900/60 bg-rose-50 dark:bg-rose-950/40 px-4 py-3 text-xs font-medium text-rose-700 dark:text-rose-300',
   });
 
+  let isSubmittingOrder = false;
+
   const handleOrderSubmit = async (e) => {
     e.preventDefault();
+    if (isSubmittingOrder) return;
     errorBanner.classList.add('hidden');
 
     if (!available) {
@@ -1640,6 +1621,24 @@ export function renderProductOrderView() {
       customerInputs[f.key] = fieldInputs[f.key]?.value?.trim() || '';
     }
 
+    const targetKey = normalizeTargetInputsKey(customerInputs);
+    const cooldownKey = targetKey ? `${user.id}:${product.id}:${targetKey}` : '';
+    if (cooldownKey) {
+      const existingExpiry = Number(orderCooldownMap.get(cooldownKey) || 0);
+      if (existingExpiry > Date.now()) {
+        showOrderCooldownToast({
+          lang,
+          expiresAtMs: existingExpiry,
+          durationMs: 2000,
+        });
+        return;
+      }
+    }
+
+    isSubmittingOrder = true;
+    // UI-only transient feedback: decoupled from API/provider request & response flow
+    showOrderDispatchedToast({ lang });
+
     try {
       const res = await apiFetch('/api/orders', {
         method: 'POST',
@@ -1649,15 +1648,35 @@ export function renderProductOrderView() {
           customer_inputs: customerInputs,
         },
       });
+      if (cooldownKey && res?.order?.status !== 'rejected') {
+        orderCooldownMap.set(cooldownKey, Date.now() + 40000);
+      }
       setState({
         user: res.user,
         modal: { type: 'order-receipt', data: res.order },
       });
       showToast(t(lang, 'orderConfirmedTitle'), 'success');
     } catch (err) {
+      if ((err.code === 'ORDER_COOLDOWN_ACTIVE' || err.status === 429) && cooldownKey) {
+        const ms = Math.max(
+          1000,
+          Number(err.data?.cooldown_expires_in_ms || Number(err.data?.retry_after_seconds || 40) * 1000)
+        );
+        const expAt = Date.now() + ms;
+        orderCooldownMap.set(cooldownKey, expAt);
+        showOrderCooldownToast({
+          lang,
+          expiresAtMs: expAt,
+          remainingSeconds: err.data?.retry_after_seconds || 40,
+          durationMs: 2000,
+        });
+        return;
+      }
       errorBanner.textContent = err.message;
       errorBanner.classList.remove('hidden');
       setState({ modal: { type: 'order-failed', data: { message: err.message } } });
+    } finally {
+      isSubmittingOrder = false;
     }
   };
 

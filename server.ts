@@ -22,7 +22,9 @@ import {
   applyExternalProviderOrderPayload,
   computeEffectiveProductPrice,
   creditUserWalletWithDebtSettlement,
+  deleteCategoryTreeSafely,
   dispatchOrderToExternalProvider,
+  findActiveOrderCooldown,
   getDescendantCategoryIds,
   getEffectiveProductPrice,
   getSettingsMap,
@@ -30,6 +32,7 @@ import {
   isSafeImageOrDataUrl,
   isSafeUrl,
   maybeUpgradeUserVipTier,
+  normalizeSliderImagePosition,
   normalizeUserDiscountPercent,
   registerSmartAlertHooks,
   resolveVipPricingContext,
@@ -1613,6 +1616,25 @@ app.post('/api/orders', requireAuth, async (req: AuthedRequest, res: Response) =
       return;
     }
     if (val) cleanedInputs[field.key] = val.slice(0, 500);
+  }
+  for (const [rawKey, rawVal] of Object.entries(customerInputs)) {
+    const cleanKey = String(rawKey || '').trim().slice(0, 80);
+    const cleanVal = String(rawVal ?? '').trim().slice(0, 500);
+    if (cleanKey && cleanVal && !cleanedInputs[cleanKey]) {
+      cleanedInputs[cleanKey] = cleanVal;
+    }
+  }
+
+  const cooldown = findActiveOrderCooldown(req.user!.id, product.id, cleanedInputs, 40);
+  if (cooldown.active) {
+    res.status(429).json({
+      error: `يرجى الانتظار ${cooldown.retryAfterSeconds} ثانية قبل إعادة شحن نفس الباقة لنفس المعرّف`,
+      code: 'ORDER_COOLDOWN_ACTIVE',
+      retry_after_seconds: cooldown.retryAfterSeconds,
+      cooldown_seconds: 40,
+      cooldown_expires_in_ms: cooldown.expiresInMs,
+    });
+    return;
   }
 
   const unitPrice = getEffectiveProductPrice(product, req.user!.vip_tier_id, req.user!.discount_percent);
@@ -4230,6 +4252,7 @@ app.post('/api/admin/sliders', requireAdmin, (req: Request, res: Response) => {
   const subtitleAr = String(req.body?.subtitle_ar || '').trim();
   const subtitleEn = String(req.body?.subtitle_en || subtitleAr).trim();
   const imageUrl = String(req.body?.image_url || '').trim();
+  const imagePosition = normalizeSliderImagePosition(req.body?.image_position);
   const linkUrl = String(req.body?.link_url || '').trim() || '#categories';
   const sortOrder = Number(req.body?.sort_order || 0);
 
@@ -4240,10 +4263,10 @@ app.post('/api/admin/sliders', requireAdmin, (req: Request, res: Response) => {
 
   const r = db
     .prepare(
-      `INSERT INTO sliders (title_ar, title_en, subtitle_ar, subtitle_en, image_url, link_url, sort_order, is_active)
-       VALUES (?, ?, ?, ?, ?, ?, ?, 1)`
+      `INSERT INTO sliders (title_ar, title_en, subtitle_ar, subtitle_en, image_url, image_position, link_url, sort_order, is_active)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1)`
     )
-    .run(titleAr, titleEn, subtitleAr, subtitleEn, imageUrl, linkUrl, sortOrder);
+    .run(titleAr, titleEn, subtitleAr, subtitleEn, imageUrl, imagePosition, linkUrl, sortOrder);
 
   const created = db.prepare('SELECT * FROM sliders WHERE id = ?').get(Number(r.lastInsertRowid));
   res.status(201).json({ slider: created });
@@ -4324,23 +4347,26 @@ app.patch('/api/admin/categories/:id', requireAdmin, (req: Request, res: Respons
 
 app.delete('/api/admin/categories/:id', requireAdmin, (req: Request, res: Response) => {
   const id = Number(req.params.id);
-  const activeProds = (
-    db.prepare('SELECT COUNT(*) as c FROM products WHERE category_id = ? AND is_active = 1').get(id) as {
-      c: number;
-    }
-  ).c;
-  const activeSubs = (
-    db.prepare('SELECT COUNT(*) as c FROM categories WHERE parent_id = ? AND is_active = 1').get(id) as {
-      c: number;
-    }
-  ).c;
-  if (activeProds > 0 || activeSubs > 0) {
-    res.status(400).json({ error: 'لا يمكن حذف قسم يحتوي على منتجات نشطة أو أقسام فرعية' });
+  if (!Number.isInteger(id) || id <= 0) {
+    res.status(400).json({ error: 'معرّف القسم غير صالح' });
     return;
   }
-  db.prepare('UPDATE categories SET is_active = 0 WHERE id = ?').run(id);
-  invalidateClientApiProductsCache();
-  res.json({ ok: true });
+  try {
+    const result = deleteCategoryTreeSafely(id);
+    if (!result.found) {
+      res.status(404).json({ error: 'القسم غير موجود' });
+      return;
+    }
+    invalidateClientApiProductsCache();
+    res.json({
+      ok: true,
+      deleted_categories_count: result.deletedCategoriesCount + result.archivedCategoriesCount,
+      deleted_products_count: result.deletedProductsCount + result.archivedProductsCount,
+      archived_products_count: result.archivedProductsCount,
+    });
+  } catch (err) {
+    res.status(500).json({ error: (err as Error).message || 'تعذر حذف القسم' });
+  }
 });
 
 app.post('/api/admin/categories/bulk-image', requireAdmin, (req: Request, res: Response) => {

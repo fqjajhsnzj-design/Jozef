@@ -148,6 +148,24 @@
   animation-play-state: paused;
 }
 
+@keyframes es-toast-shrink {
+  from {
+    transform: scaleX(1);
+  }
+  to {
+    transform: scaleX(0);
+  }
+}
+
+.es-order-toast-progress {
+  animation: es-toast-shrink 3s linear forwards;
+  transform-origin: left center;
+}
+
+[dir='rtl'] .es-order-toast-progress {
+  transform-origin: right center;
+}
+
 @media (prefers-reduced-motion: reduce) {
   .extra-spinner-ring {
     animation-duration: 1.8s;
@@ -156,6 +174,9 @@
     animation: none;
   }
   .es-ticker-track {
+    animation: none;
+  }
+  .es-order-toast-progress {
     animation: none;
   }
 }
@@ -261,9 +282,44 @@
 }
 
 .es-slider-slide {
-  aspect-ratio: 16 / 9;
-  height: calc(56.25cqw - 38px);
-  min-height: 148px;
+  height: clamp(148px, calc(56.25cqw - 38px), 240px);
+}
+
+@media (min-width: 640px) {
+  .es-slider-slide {
+    height: clamp(195px, calc(43cqw - 38px), 305px);
+  }
+}
+
+@media (min-width: 1024px) {
+  .es-slider-slide {
+    height: clamp(270px, 28cqw, 385px);
+  }
+}
+
+@media (min-width: 1280px) {
+  .es-slider-slide {
+    height: clamp(305px, 27cqw, 425px);
+  }
+}
+
+@keyframes es-success-pop {
+  0% {
+    opacity: 0;
+    transform: scale(0.72);
+  }
+  70% {
+    opacity: 1;
+    transform: scale(1.06);
+  }
+  100% {
+    opacity: 1;
+    transform: scale(1);
+  }
+}
+
+.es-success-pop {
+  animation: es-success-pop 0.34s cubic-bezier(0.22, 1, 0.36, 1) both;
 }
 
 .es-sky-scrim {

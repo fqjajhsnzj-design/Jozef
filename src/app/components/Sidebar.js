@@ -14,6 +14,8 @@ import {
 } from '../state.js';
 import { DEFAULT_LOGO_URL, DEFAULT_PROJECT_THEME } from '../themeConfig.js';
 
+const EXTRA_TEC_BRAND_IMAGE = '/assets/aistudio/1797070932548_43c5b803.png';
+
 export function renderSidebar() {
   if (!state.sidebarOpen) return null;
 
@@ -577,6 +579,39 @@ export function renderSidebar() {
         )
       ),
 
+      // Static Developer Emblem (hardcoded in Sidebar, never editable from Admin): ET mark + Extra TEC link above bottom buttons
+      el(
+        'div',
+        { className: 'flex-1 min-h-[180px] flex flex-col items-center justify-center px-4 py-6' },
+        el(
+          'a',
+          {
+            href: 'https://t.me/Extra_tec',
+            target: '_blank',
+            rel: 'noopener noreferrer',
+            'aria-label': 'Extra TEC',
+            className:
+              'group inline-flex flex-col items-center text-center gap-0.5 cursor-pointer focus:outline-none',
+          },
+          el('img', {
+            src: EXTRA_TEC_BRAND_IMAGE,
+            alt: 'ET',
+            loading: 'lazy',
+            decoding: 'async',
+            draggable: 'false',
+            referrerPolicy: 'no-referrer',
+            className:
+              'w-36 sm:w-40 h-auto object-contain shrink-0 pointer-events-none select-none transition-transform duration-200 group-hover:scale-[1.03]',
+          }),
+          el('span', {
+            dir: 'ltr',
+            className:
+              '-mt-1 text-sm font-extrabold tracking-wide text-[#0284C7] dark:text-[#38BDF8] group-hover:text-[#0EA5E9] dark:group-hover:text-sky-200 group-hover:underline underline-offset-4 transition-colors',
+            text: 'Extra TEC',
+          })
+        )
+      ),
+
       // Bottom Controls: Language + Theme + Logout
       el(
         'div',
@@ -619,20 +654,7 @@ export function renderSidebar() {
               svgIcon('log-out', 'w-4 h-4'),
               el('span', { text: t(lang, 'logout') })
             )
-          : null,
-        el(
-          'a',
-          {
-            href: 'https://t.me/Extra1_Technology',
-            target: '_blank',
-            rel: 'noopener noreferrer',
-            className:
-              'w-full flex items-center justify-center gap-2 py-2 px-3 rounded-xl border border-[#0284C7] dark:border-slate-800 bg-[#0284C7] hover:bg-[#0369A1] dark:bg-[#111827] dark:hover:bg-[#1F2937] text-xs font-semibold text-white transition-colors',
-          },
-          svgIcon('send', 'w-3.5 h-3.5 text-sky-100 dark:text-[#38BDF8] shrink-0'),
-          el('span', { text: 'برمجة Extra_Tec' }),
-          svgIcon('external-link', 'w-3 h-3 text-sky-100/90 dark:text-slate-400 shrink-0')
-        )
+          : null
       )
     )
   );

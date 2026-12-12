@@ -431,6 +431,251 @@ export function isDescendantCategory(ancestorId: number, candidateId: number): b
   return getDescendantCategoryIds(ancestorId).includes(candidateId);
 }
 
+const SAFE_SLIDER_POSITION_KEYWORDS = new Set([
+  'center',
+  'top',
+  'bottom',
+  'left',
+  'right',
+  'top center',
+  'bottom center',
+  'left center',
+  'right center',
+]);
+
+export function normalizeSliderImagePosition(raw: unknown): string {
+  const s = String(raw ?? '').trim().toLowerCase().replace(/\s+/g, ' ');
+  if (!s) return 'center';
+  if (SAFE_SLIDER_POSITION_KEYWORDS.has(s)) return s;
+  const pctMatch = /^(\d{1,3})%\s+(\d{1,3})%$/.exec(s);
+  if (pctMatch) {
+    const x = Math.max(0, Math.min(100, Number(pctMatch[1])));
+    const y = Math.max(0, Math.min(100, Number(pctMatch[2])));
+    return `${x}% ${y}%`;
+  }
+  return 'center';
+}
+
+export function normalizeOrderTargetKey(inputs: Record<string, unknown> | null | undefined): string {
+  if (!inputs || typeof inputs !== 'object' || Array.isArray(inputs)) return '';
+  const pairs: string[] = [];
+  const keys = Object.keys(inputs).sort((a, b) => a.localeCompare(b));
+  for (const key of keys) {
+    const k = key.trim().toLowerCase();
+    const v = String(inputs[key] ?? '')
+      .trim()
+      .replace(/\s+/g, ' ')
+      .toLowerCase();
+    if (k && v) {
+      pairs.push(`${k}=${v}`);
+    }
+  }
+  return pairs.join('&');
+}
+
+export interface OrderCooldownCheckResult {
+  active: boolean;
+  retryAfterSeconds: number;
+  expiresInMs: number;
+  conflictingOrderId?: number;
+}
+
+export function findActiveOrderCooldown(
+  userId: number,
+  productId: number,
+  inputs: Record<string, unknown>,
+  cooldownSeconds = 40
+): OrderCooldownCheckResult {
+  const targetKey = normalizeOrderTargetKey(inputs);
+  if (!userId || !productId || !targetKey) {
+    return { active: false, retryAfterSeconds: 0, expiresInMs: 0 };
+  }
+
+  const windowSec = Math.max(1, Number(cooldownSeconds) || 40);
+  const recentRows = db
+    .prepare(
+      `SELECT id, customer_inputs_json,
+              ((julianday('now') - julianday(created_at)) * 86400.0) AS elapsed_sec
+       FROM orders
+       WHERE user_id = ?
+         AND product_id = ?
+         AND status != 'rejected'
+         AND created_at >= datetime('now', ?)
+       ORDER BY id DESC
+       LIMIT 25`
+    )
+    .all(userId, productId, `-${windowSec + 5} seconds`) as Array<{
+    id: number;
+    customer_inputs_json: string;
+    elapsed_sec: number;
+  }>;
+
+  for (const row of recentRows) {
+    let parsed: Record<string, unknown> = {};
+    try {
+      const p = JSON.parse(row.customer_inputs_json || '{}');
+      if (p && typeof p === 'object' && !Array.isArray(p)) {
+        parsed = p as Record<string, unknown>;
+      }
+    } catch {
+      parsed = {};
+    }
+    if (normalizeOrderTargetKey(parsed) !== targetKey) continue;
+
+    const elapsed = Math.max(0, Number(row.elapsed_sec || 0));
+    if (elapsed < windowSec) {
+      const remainingExactSec = Math.max(0.1, windowSec - elapsed);
+      return {
+        active: true,
+        retryAfterSeconds: Math.max(1, Math.min(windowSec, Math.ceil(remainingExactSec))),
+        expiresInMs: Math.max(1000, Math.ceil(remainingExactSec * 1000)),
+        conflictingOrderId: row.id,
+      };
+    }
+  }
+
+  return { active: false, retryAfterSeconds: 0, expiresInMs: 0 };
+}
+
+export interface RecursiveCategoryDeleteResult {
+  found: boolean;
+  deletedCategoriesCount: number;
+  archivedCategoriesCount: number;
+  deletedProductsCount: number;
+  archivedProductsCount: number;
+}
+
+export function deleteCategoryTreeSafely(rootCategoryId: number): RecursiveCategoryDeleteResult {
+  const rootId = Number(rootCategoryId || 0);
+  if (!rootId) {
+    return {
+      found: false,
+      deletedCategoriesCount: 0,
+      archivedCategoriesCount: 0,
+      deletedProductsCount: 0,
+      archivedProductsCount: 0,
+    };
+  }
+
+  const rootExists = db.prepare('SELECT id FROM categories WHERE id = ?').get(rootId) as { id: number } | undefined;
+  if (!rootExists) {
+    return {
+      found: false,
+      deletedCategoriesCount: 0,
+      archivedCategoriesCount: 0,
+      deletedProductsCount: 0,
+      archivedProductsCount: 0,
+    };
+  }
+
+  // Collect ALL descendant categories (including inactive) so no orphan child blocks deletion
+  const allCats = db.prepare('SELECT id, parent_id FROM categories').all() as Array<{
+    id: number;
+    parent_id: number | null;
+  }>;
+  const childrenMap = new Map<number, number[]>();
+  for (const row of allCats) {
+    if (row.parent_id !== null && row.parent_id !== undefined) {
+      const pid = Number(row.parent_id);
+      const list = childrenMap.get(pid) || [];
+      list.push(Number(row.id));
+      childrenMap.set(pid, list);
+    }
+  }
+  const visited = new Set<number>([rootId]);
+  const bfsOrder: number[] = [rootId];
+  for (let i = 0; i < bfsOrder.length; i += 1) {
+    const cur = bfsOrder[i];
+    for (const childId of childrenMap.get(cur) || []) {
+      if (!visited.has(childId)) {
+        visited.add(childId);
+        bfsOrder.push(childId);
+      }
+    }
+  }
+
+  const subtreeIds = Array.from(visited);
+  const placeholders = subtreeIds.map(() => '?').join(', ');
+
+  let deletedProductsCount = 0;
+  let archivedProductsCount = 0;
+  let deletedCategoriesCount = 0;
+  let archivedCategoriesCount = 0;
+
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    const subtreeProducts = db
+      .prepare(`SELECT id, category_id FROM products WHERE category_id IN (${placeholders})`)
+      .all(...subtreeIds) as Array<{ id: number; category_id: number }>;
+
+    const hasOrderStmt = db.prepare('SELECT 1 FROM orders WHERE product_id = ? LIMIT 1');
+    const delStockStmt = db.prepare('DELETE FROM stock_codes WHERE product_id = ?');
+    const delVipRateStmt = db.prepare('DELETE FROM product_vip_rates WHERE product_id = ?');
+    const delProductStmt = db.prepare('DELETE FROM products WHERE id = ?');
+    const archiveProductStmt = db.prepare(
+      'UPDATE products SET is_active = 0, is_visible = 0, is_available = 0 WHERE id = ?'
+    );
+
+    const categoriesWithKeptHistory = new Set<number>();
+
+    for (const prod of subtreeProducts) {
+      const linkedOrder = hasOrderStmt.get(prod.id);
+      if (linkedOrder) {
+        archiveProductStmt.run(prod.id);
+        categoriesWithKeptHistory.add(Number(prod.category_id));
+        archivedProductsCount += 1;
+      } else {
+        delStockStmt.run(prod.id);
+        delVipRateStmt.run(prod.id);
+        delProductStmt.run(prod.id);
+        deletedProductsCount += 1;
+      }
+    }
+
+    // Delete deepest categories first so parent_id references clear cleanly
+    const reverseOrder = [...bfsOrder].reverse();
+    const delCatStmt = db.prepare('DELETE FROM categories WHERE id = ?');
+    const archiveCatStmt = db.prepare(
+      'UPDATE categories SET is_active = 0, parent_id = NULL, slug = ? WHERE id = ?'
+    );
+    const stamp = Date.now();
+
+    for (const cid of reverseOrder) {
+      if (categoriesWithKeptHistory.has(cid)) {
+        archiveCatStmt.run(`deleted-${cid}-${stamp}`, cid);
+        archivedCategoriesCount += 1;
+      } else {
+        delCatStmt.run(cid);
+        deletedCategoriesCount += 1;
+      }
+    }
+
+    db.exec('COMMIT');
+  } catch (err) {
+    try {
+      db.exec('ROLLBACK');
+    } catch {
+      // ignore rollback error
+    }
+    throw err;
+  }
+
+  return {
+    found: true,
+    deletedCategoriesCount,
+    archivedCategoriesCount,
+    deletedProductsCount,
+    archivedProductsCount,
+  };
+}
+
+export function redactProviderSecret(text: string, apiToken?: string): string {
+  const cleanText = String(text || '');
+  const tok = String(apiToken || '').trim();
+  if (!cleanText || tok.length < 6) return cleanText;
+  return cleanText.split(tok).join('[REDACTED]');
+}
+
 export function isSafeExternalApiUrl(url: string): boolean {
   try {
     const parsed = new URL(url.trim());
@@ -1195,7 +1440,10 @@ export async function dispatchOrderToExternalProvider(orderId: number): Promise<
     const elapsedSec = Math.max(1, Math.round((Date.now() - startedAt) / 1000));
     const rawText = await res.text().catch(() => '');
     const parsed = parseRawProviderBody(rawText);
-    const serializedRaw = serializeRawProviderResponse(rawText, parsed);
+    const serializedRaw = redactProviderSecret(
+      serializeRawProviderResponse(rawText, parsed),
+      prov.api_token
+    );
 
     const rawObj =
       parsed && typeof parsed === 'object' && !Array.isArray(parsed)
@@ -1233,12 +1481,15 @@ export async function dispatchOrderToExternalProvider(orderId: number): Promise<
         : 'cancelled'
       : statusNorm.canonical;
 
-    const extractedReply = extractFullProviderReply(
-      Object.keys(inner).length > 0 ? inner : rawObj,
-      parsed,
-      rawText,
-      canonicalForExtraction
-    ).slice(0, 16000);
+    const extractedReply = redactProviderSecret(
+      extractFullProviderReply(
+        Object.keys(inner).length > 0 ? inner : rawObj,
+        parsed,
+        rawText,
+        canonicalForExtraction
+      ).slice(0, 16000),
+      prov.api_token
+    );
 
     const msgDefaults = getOrderMessageDefaults();
 
@@ -1398,7 +1649,7 @@ export interface OrderSyncOutcome {
  */
 export function applyExternalProviderOrderPayload(
   orderId: number,
-  prov: { id: number; name: string; provider_type?: string },
+  prov: { id: number; name: string; provider_type?: string; api_token?: string },
   parsedPayload: unknown,
   rawText: string,
   elapsedOverride?: number
@@ -1421,7 +1672,10 @@ export function applyExternalProviderOrderPayload(
 
   if (!ord) return { ok: false, changed: false, status: '', normalizedStatus: '', error: 'الطلب غير موجود' };
 
-  const serializedRaw = serializeRawProviderResponse(rawText, parsedPayload);
+  const serializedRaw = redactProviderSecret(
+    serializeRawProviderResponse(rawText, parsedPayload),
+    prov.api_token
+  );
   const entry = extractOrderEntryFromStatusResponse(parsedPayload, {
     apiOrderId: ord.api_order_id,
     orderUuid: ord.order_uuid,
@@ -1457,12 +1711,15 @@ export function applyExternalProviderOrderPayload(
     return { ok: true, changed: false, status: ord.status, normalizedStatus: statusNorm.canonical };
   }
 
-  const extractedReply = extractFullProviderReply(
-    entry,
-    parsedPayload,
-    rawText,
-    statusNorm.canonical
-  ).slice(0, 16000);
+  const extractedReply = redactProviderSecret(
+    extractFullProviderReply(
+      entry,
+      parsedPayload,
+      rawText,
+      statusNorm.canonical
+    ).slice(0, 16000),
+    prov.api_token
+  );
   const extOrderId =
     extractExternalOrderIdFromResponse(entry) ||
     String(entry.order_id ?? entry.id ?? entry.order ?? ord.api_order_id ?? '').trim().slice(0, 120);
